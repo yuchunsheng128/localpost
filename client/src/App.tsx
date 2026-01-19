@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
+import { invoke } from '@tauri-apps/api/core';
 import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal } from 'lucide-react';
 
 interface ApiRequest {
@@ -131,13 +132,27 @@ const App: React.FC = () => {
         return acc;
       }, {} as any);
 
-      const res = await axios.post('http://localhost:3001/api/proxy', {
-        method: activeRequest.method,
-        url: resolvedUrl,
-        headers: headersObj,
-        data: resolvedBody ? JSON.parse(resolvedBody) : undefined,
-      });
-      setResponse(res.data);
+      let responseData;
+      // @ts-ignore
+      if (window.__TAURI_INTERNALS__) {
+        responseData = await invoke('proxy_request', {
+          req: {
+            method: activeRequest.method,
+            url: resolvedUrl,
+            headers: headersObj,
+            data: resolvedBody ? JSON.parse(resolvedBody) : null,
+          }
+        });
+      } else {
+        const res = await axios.post('http://localhost:3001/api/proxy', {
+          method: activeRequest.method,
+          url: resolvedUrl,
+          headers: headersObj,
+          data: resolvedBody ? JSON.parse(resolvedBody) : undefined,
+        });
+        responseData = res.data;
+      }
+      setResponse(responseData);
     } catch (err: any) {
       setResponse({ 
         status: err.response?.status || 500,
