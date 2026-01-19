@@ -58,6 +58,8 @@ const App: React.FC = () => {
     return localStorage.getItem('active-env-id') || 'no-env';
   });
   const [isEnvModalOpen, setIsEnvModalOpen] = useState(false);
+  const [isAddingGroup, setIsAddingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('theme');
@@ -66,6 +68,11 @@ const App: React.FC = () => {
 
   useEffect(() => {
     localStorage.setItem('theme', theme);
+    if (theme === 'dark') {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
   }, [theme]);
 
   useEffect(() => {
@@ -178,11 +185,17 @@ const App: React.FC = () => {
   };
 
   const addGroup = () => {
-    const name = prompt('Enter group name:');
-    if (name) {
-      const newGroup = { id: Date.now().toString(), name, requests: [] };
+    setNewGroupName('');
+    setIsAddingGroup(true);
+  };
+
+  const handleAddGroup = () => {
+    if (newGroupName.trim()) {
+      const newGroup = { id: Date.now().toString(), name: newGroupName.trim(), requests: [] };
       setGroups([...groups, newGroup]);
       setSelectedGroupId(newGroup.id);
+      setNewGroupName('');
+      setIsAddingGroup(false);
     }
   };
 
@@ -431,6 +444,39 @@ const App: React.FC = () => {
               ))}
             </select>
           </div>
+
+          {isAddingGroup && (
+            <div className="mb-4 p-2 bg-gray-50 dark:bg-gray-800 rounded border border-blue-500">
+              <input
+                autoFocus
+                placeholder="Group Name"
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleAddGroup();
+                  if (e.key === 'Escape') {
+                    setIsAddingGroup(false);
+                    setNewGroupName('');
+                  }
+                }}
+                className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm mb-2 outline-none focus:border-blue-500"
+              />
+              <div className="flex justify-end gap-2">
+                <button 
+                  onClick={() => { setIsAddingGroup(false); setNewGroupName(''); }}
+                  className="text-xs text-gray-500 hover:text-gray-700"
+                >
+                  Cancel
+                </button>
+                <button 
+                  onClick={handleAddGroup}
+                  className="text-xs bg-blue-600 text-white px-2 py-1 rounded hover:bg-blue-700"
+                >
+                  Create
+                </button>
+              </div>
+            </div>
+          )}
 
           {groups.map(group => (
             <div key={group.id} className="mb-4">
@@ -703,15 +749,18 @@ const EnvironmentModal: React.FC<{
 }> = ({ isOpen, onClose, environments, setEnvironments }) => {
   const [selectedId, setSelectedId] = useState<string>(environments[0]?.id);
   const selectedEnv = environments.find(e => e.id === selectedId);
+  const [isAddingEnv, setIsAddingEnv] = useState(false);
+  const [newEnvName, setNewEnvName] = useState('');
 
   if (!isOpen) return null;
 
-  const addEnv = () => {
-    const name = prompt('Environment name:');
-    if (name) {
-      const newEnv = { id: Date.now().toString(), name, variables: [] };
+  const handleAddEnv = () => {
+    if (newEnvName.trim()) {
+      const newEnv = { id: Date.now().toString(), name: newEnvName.trim(), variables: [] };
       setEnvironments([...environments, newEnv]);
       setSelectedId(newEnv.id);
+      setNewEnvName('');
+      setIsAddingEnv(false);
     }
   };
 
@@ -740,12 +789,35 @@ const EnvironmentModal: React.FC<{
         
         <div className="flex-1 flex overflow-hidden">
           <div className="w-1/3 border-r border-gray-200 dark:border-gray-700 p-4 overflow-y-auto">
-            <button 
-              onClick={addEnv}
-              className="w-full mb-4 flex items-center justify-center gap-2 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm font-medium"
-            >
-              <Plus size={16} /> New Environment
-            </button>
+            {isAddingEnv ? (
+              <div className="mb-4 p-2 bg-gray-50 dark:bg-gray-800 rounded border border-blue-500">
+                <input
+                  autoFocus
+                  placeholder="Env Name"
+                  value={newEnvName}
+                  onChange={(e) => setNewEnvName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleAddEnv();
+                    if (e.key === 'Escape') setIsAddingEnv(false);
+                  }}
+                  className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm mb-2 outline-none"
+                />
+                <div className="flex justify-end gap-2">
+                  <button onClick={() => setIsAddingEnv(false)} className="text-[10px] text-gray-500">Cancel</button>
+                  <button onClick={handleAddEnv} className="text-[10px] bg-blue-600 text-white px-2 py-0.5 rounded">Save</button>
+                </div>
+              </div>
+            ) : (
+              <button 
+                onClick={() => {
+                  setNewEnvName('');
+                  setIsAddingEnv(true);
+                }}
+                className="w-full mb-4 flex items-center justify-center gap-2 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm font-medium"
+              >
+                <Plus size={16} /> New Environment
+              </button>
+            )}
             <div className="space-y-1">
               {environments.map(env => (
                 <div 
