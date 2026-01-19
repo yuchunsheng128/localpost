@@ -104,14 +104,17 @@ const App: React.FC = () => {
 
   useEffect(() => {
     // @ts-ignore
-    if (window.__TAURI_INTERNALS__ && activeRequest.method === 'gRPC' && activeRequest.proto) {
-      invoke('parse_proto', { proto: activeRequest.proto, protoPath: activeRequest.protoPath })
+    if (window.__TAURI_INTERNALS__ && activeRequest.method === 'gRPC' && activeRequest.protoPath) {
+      invoke('parse_proto', { 
+        proto: activeRequest.proto || '', 
+        proto_path: activeRequest.protoPath
+      })
         .then(res => setParsedServices(res as any))
         .catch(err => console.error('Parse error:', err));
     } else {
       setParsedServices([]);
     }
-  }, [activeRequest.proto, activeRequest.protoPath, activeRequest.method]);
+  }, [activeRequest.protoPath, activeRequest.method]);
 
   useEffect(() => {
     localStorage.setItem('expanded-groups', JSON.stringify(Array.from(expandedGroups)));
@@ -248,7 +251,7 @@ const App: React.FC = () => {
                 service: activeRequest.service || '',
                 method: activeRequest.grpcMethod || '',
                 proto: activeRequest.proto || '',
-                proto_path: activeRequest.protoPath || null,
+                protoPath: activeRequest.protoPath || null,
                 data: resolvedBody ? JSON.parse(resolvedBody) : {},
               }
             });
@@ -612,6 +615,24 @@ const App: React.FC = () => {
     }
   };
 
+  const handleOpenLogs = async () => {
+    console.log('handleOpenLogs clicked');
+    // @ts-ignore
+    if (window.__TAURI_INTERNALS__) {
+      console.log('In Tauri environment, invoking open_logs');
+      try {
+        const path = await invoke('open_logs');
+        console.log('open_logs invoked successfully, path:', path);
+      } catch (err) {
+        console.error('Failed to open logs:', err);
+        alert(`Failed to open log directory: ${err}`);
+      }
+    } else {
+      console.log('Not in Tauri environment');
+      alert('Log directory access is only available in the desktop application.');
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const target = e.target as HTMLTextAreaElement;
     const { selectionStart, selectionEnd, value } = target;
@@ -691,22 +712,8 @@ const App: React.FC = () => {
               className="hidden" 
             />
             <button 
-              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-              className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
-              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-            >
-              {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
-            </button>
-            <button 
-              onClick={() => fileInputRef.current?.click()}
-              className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
-              title="Import Postman Collection"
-            >
-              <Upload size={18} />
-            </button>
-            <button 
               onClick={() => addGroup()}
-              className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
+              className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded text-gray-500 dark:text-gray-400"
               title="New Group"
             >
               <FolderPlus size={18} />
@@ -723,7 +730,7 @@ const App: React.FC = () => {
                 grpcMethod: '',
                 proto: '',
               })}
-              className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
+              className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded text-gray-500 dark:text-gray-400"
               title="New Request"
             >
               <Plus size={20} />
@@ -817,6 +824,39 @@ const App: React.FC = () => {
                 loadingIds={loadingIds}
               />
             ))}
+          </div>
+        </div>
+
+        {/* Sidebar Footer */}
+        <div className="mt-auto pt-4 border-t border-gray-200 dark:border-gray-700 flex items-center justify-between px-2 pb-4 bg-inherit">
+          <div className="flex gap-3 flex-wrap">
+            <button 
+              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              className="p-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 cursor-pointer transition-colors z-10"
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            >
+              {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+            </button>
+            <button 
+              onClick={() => {
+                console.log('Terminal button clicked');
+                handleOpenLogs();
+              }}
+              className="p-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 cursor-pointer transition-colors z-10"
+              title="Open Log Directory"
+            >
+              <Terminal size={18} />
+            </button>
+            <button 
+              onClick={() => fileInputRef.current?.click()}
+              className="p-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 cursor-pointer transition-colors z-10"
+              title="Import Postman Collection"
+            >
+              <Upload size={18} />
+            </button>
+          </div>
+          <div className="text-[10px] text-gray-400 dark:text-gray-600 font-medium pr-2 whitespace-nowrap">
+            v0.1.0
           </div>
         </div>
       </div>
@@ -953,35 +993,42 @@ const App: React.FC = () => {
                 <div>
                   <div className="flex justify-between items-center mb-2">
                     <label className="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase block">Proto Definition</label>
-                    <input 
-                      type="file" 
-                      ref={protoFileInputRef} 
-                      onChange={handleProtoImport} 
-                      accept=".proto" 
-                      className="hidden" 
-                    />
-                    <button 
-                      onClick={() => {
-                        // @ts-ignore
-                        if (window.__TAURI_INTERNALS__) handlePickProtoFile();
-                        else protoFileInputRef.current?.click();
-                      }}
-                      className="text-[10px] bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 px-2 py-0.5 rounded hover:bg-blue-200 dark:hover:bg-blue-900/60 transition-colors flex items-center gap-1"
-                    >
-                      <Upload size={10} /> {activeRequest.protoPath ? 'Change File' : 'Load File'}
-                    </button>
-                  </div>
-                  {activeRequest.protoPath && (
-                    <div className="text-[10px] text-gray-400 mb-2 truncate" title={activeRequest.protoPath}>
-                      Path: {activeRequest.protoPath}
+                    <div className="flex gap-2">
+                      {activeRequest.protoPath && (
+                        <button 
+                          onClick={() => setActiveRequest({...activeRequest, protoPath: '', proto: '', service: '', grpcMethod: ''})}
+                          className="text-[10px] text-red-500 hover:text-red-600 font-medium"
+                        >
+                          Clear
+                        </button>
+                      )}
+                      <input 
+                        type="file" 
+                        ref={protoFileInputRef} 
+                        onChange={handleProtoImport} 
+                        accept=".proto" 
+                        className="hidden" 
+                      />
                     </div>
-                  )}
-                  <textarea 
-                    placeholder="syntax = 'proto3'; ..."
-                    value={activeRequest.proto || ''}
-                    onChange={(e) => setActiveRequest({...activeRequest, proto: e.target.value, protoPath: ''})}
-                    className="w-full h-32 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-2 font-mono text-xs outline-none focus:border-blue-500 resize-none"
-                  />
+                  </div>
+                  <div 
+                    onClick={() => {
+                      // @ts-ignore
+                      if (window.__TAURI_INTERNALS__) handlePickProtoFile();
+                      else protoFileInputRef.current?.click();
+                    }}
+                    className="w-full border-2 border-dashed border-blue-200 dark:border-blue-900/50 rounded-lg p-4 flex flex-col items-center justify-center gap-2 cursor-pointer hover:bg-blue-50/50 dark:hover:bg-blue-900/10 transition-colors"
+                  >
+                    <Upload size={20} className="text-blue-500" />
+                    <div className="text-xs text-blue-600 dark:text-blue-400 font-medium">
+                      {activeRequest.protoPath ? 'Change Proto File' : 'Choose Proto File'}
+                    </div>
+                    {activeRequest.protoPath && (
+                      <div className="text-[10px] text-gray-400 dark:text-gray-500 break-all text-center max-w-full px-2" title={activeRequest.protoPath}>
+                        {activeRequest.protoPath}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

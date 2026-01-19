@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tauri::Manager;
 use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor};
 use prost_reflect::prost::Message;
 use tonic::codec::{Codec, Decoder, Encoder};
@@ -14,6 +15,7 @@ struct AppState {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProxyRequest {
     id: String,
     method: String,
@@ -23,9 +25,9 @@ struct ProxyRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ProxyResponse {
     status: u16,
-    #[serde(rename = "statusText")]
     status_text: String,
     headers: HashMap<String, String>,
     data: serde_json::Value,
@@ -112,6 +114,7 @@ async fn proxy_request(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GrpcRequest {
     id: String,
     url: String,
@@ -120,6 +123,51 @@ struct GrpcRequest {
     proto: String,
     proto_path: Option<String>,
     data: serde_json::Value,
+}
+
+fn get_smart_include_paths(proto_path: &Path) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    
+    // 1. Get absolute path
+    let abs_path = if proto_path.is_absolute() {
+        proto_path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(proto_path)
+    };
+
+    // 2. Try to get canonical path (resolves symlinks like /Users -> /var/users)
+    let canonical_path = std::fs::canonicalize(&abs_path).ok();
+    
+    let add_parents = |start_path: &Path, paths: &mut Vec<std::path::PathBuf>| {
+        if let Some(parent) = start_path.parent() {
+            let mut current = parent.to_path_buf();
+            for _ in 0..5 {
+                paths.push(current.clone());
+                if let Some(next) = current.parent() {
+                    current = next.to_path_buf();
+                } else {
+                    break;
+                }
+            }
+        }
+    };
+
+    // Add parents of both raw and canonical paths
+    add_parents(&abs_path, &mut paths);
+    if let Some(cp) = &canonical_path {
+        add_parents(cp, &mut paths);
+    }
+
+    // 3. Add current working directory as fallback
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd);
+    }
+
+    // Deduplicate while preserving order
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| !p.as_os_str().is_empty() && seen.insert(p.clone()));
+    
+    paths
 }
 
 #[tauri::command]
@@ -140,23 +188,39 @@ async fn grpc_request(
         log::info!("Starting gRPC setup for {}", id_for_future);
         let mut pool = DescriptorPool::new();
         
-        let (proto_file, include_paths) = if let Some(path_str) = &req.proto_path {
+        let (proto_file_rel, include_paths, temp_full_path) = if let Some(path_str) = &req.proto_path {
             let path = Path::new(path_str);
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            (path.to_path_buf(), vec![parent.to_path_buf()])
+            if !path.exists() {
+                return Err(format!("Proto file not found at: {}", path_str));
+            }
+            
+            // List files for debugging
+            if let Some(parent) = path.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    let files: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+                    log::info!("Files in parent dir {:?}: {:?}", parent, files);
+                }
+            }
+
+            let file_name = path.file_name().ok_or("Invalid proto file name")?;
+            (std::path::PathBuf::from(file_name), get_smart_include_paths(path), None)
         } else {
             let temp_dir = std::env::temp_dir();
-            let proto_path = temp_dir.join(format!("temp_{}.proto", uuid::Uuid::new_v4()));
-            std::fs::write(&proto_path, &req.proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
-            (proto_path, vec![temp_dir])
+            let file_name = format!("temp_{}.proto", uuid::Uuid::new_v4());
+            let full_path = temp_dir.join(&file_name);
+            std::fs::write(&full_path, &req.proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
+            (std::path::PathBuf::from(file_name), vec![temp_dir], Some(full_path))
         };
+
+        log::info!("Compiling proto {:?} for {} with smart includes {:?}", proto_file_rel, id_for_future, include_paths);
+        let file_descriptor_set = protox::compile([&proto_file_rel], &include_paths)
+            .map_err(|e| {
+                log::error!("Protox compilation failed: {}. Searched in: {:?}", e, include_paths);
+                format!("Failed to compile proto: {}. Search paths: {:?}", e, include_paths)
+            })?;
         
-        log::info!("Compiling proto for {}", id_for_future);
-        let file_descriptor_set = protox::compile([&proto_file], include_paths)
-            .map_err(|e| format!("Failed to compile proto: {}", e))?;
-        
-        if req.proto_path.is_none() {
-            let _ = std::fs::remove_file(&proto_file);
+        if let Some(full_path) = temp_full_path {
+            let _ = std::fs::remove_file(full_path);
         }
         
         pool.add_file_descriptor_set(file_descriptor_set)
@@ -239,32 +303,98 @@ fn cancel_request(id: String, state: tauri::State<'_, AppState>) {
     }
 }
 
+#[tauri::command]
+fn open_logs(app: tauri::AppHandle) -> Result<String, String> {
+    log::info!("Command 'open_logs' called");
+    let log_dir = app.path().app_log_dir().map_err(|e: tauri::Error| e.to_string())?;
+    log::info!("Log directory path: {:?}", log_dir);
+    
+    // Create the directory if it doesn't exist
+    if !log_dir.exists() {
+        log::info!("Creating log directory...");
+        std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+    }
+
+    let log_dir_str = log_dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        log::info!("Opening directory on macOS: {}", log_dir_str);
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&log_dir)
+            .status()
+            .map_err(|e| format!("Failed to run 'open': {}", e))?;
+        
+        if !status.success() {
+            return Err(format!("'open' command exited with status: {}", status));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        log::info!("Opening directory on Windows: {}", log_dir_str);
+        std::process::Command::new("explorer")
+            .arg(&log_dir)
+            .spawn()
+            .map_err(|e| format!("Failed to run 'explorer': {}", e))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        log::info!("Opening directory on Linux: {}", log_dir_str);
+        std::process::Command::new("xdg-open")
+            .arg(&log_dir)
+            .spawn()
+            .map_err(|e| format!("Failed to run 'xdg-open': {}", e))?;
+    }
+    Ok(log_dir_str)
+}
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ProtoService {
     name: String,
     methods: Vec<String>,
 }
 
 #[tauri::command]
-async fn parse_proto(proto: String, proto_path: Option<String>) -> Result<Vec<ProtoService>, String> {
+async fn parse_proto(
+    proto: String, 
+    proto_path: Option<String>
+) -> Result<Vec<ProtoService>, String> {
     let mut pool = DescriptorPool::new();
     
-    let (proto_file, include_paths) = if let Some(path_str) = &proto_path {
+    let (proto_file_rel, include_paths, temp_full_path) = if let Some(path_str) = &proto_path {
         let path = Path::new(path_str);
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        (path.to_path_buf(), vec![parent.to_path_buf()])
+        if !path.exists() {
+            return Err(format!("Proto file not found at: {}", path_str));
+        }
+        
+        // List files for debugging
+        if let Some(parent) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                let files: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+                log::info!("Files in parent dir {:?}: {:?}", parent, files);
+            }
+        }
+
+        let file_name = path.file_name().ok_or("Invalid proto file name")?;
+        (std::path::PathBuf::from(file_name), get_smart_include_paths(path), None)
     } else {
         let temp_dir = std::env::temp_dir();
-        let proto_path = temp_dir.join(format!("temp_{}.proto", uuid::Uuid::new_v4()));
-        std::fs::write(&proto_path, &proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
-        (proto_path, vec![temp_dir])
+        let file_name = format!("temp_{}.proto", uuid::Uuid::new_v4());
+        let full_path = temp_dir.join(&file_name);
+        std::fs::write(&full_path, &proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
+        (std::path::PathBuf::from(file_name), vec![temp_dir], Some(full_path))
     };
     
-    let file_descriptor_set = protox::compile([&proto_file], include_paths)
-        .map_err(|e| format!("Failed to compile proto: {}", e))?;
+    log::info!("Parsing proto {:?} with smart includes {:?}", proto_file_rel, include_paths);
+    let file_descriptor_set = protox::compile([&proto_file_rel], &include_paths)
+        .map_err(|e| {
+            log::error!("Protox compilation failed during parsing: {}. Searched in: {:?}", e, include_paths);
+            format!("Failed to compile proto: {}. Search paths: {:?}", e, include_paths)
+        })?;
     
-    if proto_path.is_none() {
-        let _ = std::fs::remove_file(&proto_file);
+    if let Some(full_path) = temp_full_path {
+        let _ = std::fs::remove_file(full_path);
     }
     
     pool.add_file_descriptor_set(file_descriptor_set)
@@ -335,6 +465,7 @@ pub fn run() {
         .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout))
         .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stderr))
         .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview))
+        .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir { file_name: None }))
         .build()
     )
     .plugin(tauri_plugin_dialog::init())
@@ -342,7 +473,7 @@ pub fn run() {
     .manage(AppState {
       cancellation_tokens: Mutex::new(HashMap::new()),
     })
-    .invoke_handler(tauri::generate_handler![proxy_request, grpc_request, parse_proto, cancel_request])
+    .invoke_handler(tauri::generate_handler![proxy_request, grpc_request, parse_proto, cancel_request, open_logs])
     .setup(|_app| {
       Ok(())
     })
