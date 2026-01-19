@@ -1,13 +1,17 @@
 # LocalPostman Architecture Overview
 
 ## 1. Project Overview
-LocalPostman is a cross-platform API client (similar to Postman) designed for testing and debugging HTTP requests. It features a React-based frontend and a dual-backend architecture:
-- **Web/Development**: A Node.js Express server acts as a proxy to bypass CORS restrictions.
-- **Desktop**: A Tauri wrapper provides a native MacOS/Windows/Linux experience, using a Rust-based proxy backend.
+LocalPostman is a cross-platform API client (similar to Postman) designed for testing and debugging HTTP and gRPC requests. It features a React-based frontend and a dual-backend architecture:
+- **Web/Development**: A Node.js Express server acts as a proxy to bypass CORS restrictions for HTTP.
+- **Desktop**: A Tauri wrapper provides a native MacOS/Windows/Linux experience, using a Rust-based proxy backend for both HTTP and gRPC.
 
-The application allows users to organize requests into collections, manage environments/variables, and inspect responses with syntax highlighting.
+The application allows users to organize requests into collections, manage environments/variables, and inspect responses with syntax highlighting. gRPC support requires the desktop application and involves dynamic proto compilation.
 
-## 2. Build & Commands
+## 2. Protocol Support
+- **HTTP**: Standard support for GET, POST, PUT, DELETE, PATCH via both Node.js and Rust proxies.
+- **gRPC**: Supported in the desktop version. Users provide the server URL (e.g., `http://localhost:50051`), Service Name, Method Name, and Proto definition. The backend compiles the proto dynamically and executes the unary call.
+
+## 3. Build & Commands
 Commands are managed primarily through the root `package.json` and the Tauri CLI.
 
 ### Development

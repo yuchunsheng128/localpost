@@ -23,4 +23,13 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.9.5", features = [] }
 tauri-plugin-log = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
 reqwest = { version = "0.12", features = ["json"] }
+tonic = { version = "0.12", features = ["tls", "transport"] }
+prost = "0.13"
+prost-reflect = { version = "0.14", features = ["serde"] }
+tokio = { version = "1", features = ["full"] }
+protox = "0.7"
+http = "1"
+uuid = { version = "1", features = ["v4"] }

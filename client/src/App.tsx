@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { invoke } from '@tauri-apps/api/core';
-import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal } from 'lucide-react';
+import { open } from '@tauri-apps/plugin-dialog';
+import { readTextFile } from '@tauri-apps/plugin-fs';
+import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal, ChevronRight, ChevronDown } from 'lucide-react';
 
 interface ApiRequest {
   id: string;
@@ -10,12 +12,17 @@ interface ApiRequest {
   url: string;
   headers: { key: string; value: string }[];
   body: string;
+  service?: string;
+  grpcMethod?: string;
+  proto?: string;
+  protoPath?: string;
 }
 
 interface ApiGroup {
   id: string;
   name: string;
   requests: ApiRequest[];
+  groups?: ApiGroup[];
 }
 
 interface EnvVariable {
@@ -45,10 +52,11 @@ const App: React.FC = () => {
   });
 
   const [selectedGroupId, setSelectedGroupId] = useState<string>(groups[0].id);
-  const [response, setResponse] = useState<any>(null);
-  const [loading, setLoading] = useState(false);
+  const [responses, setResponses] = useState<Record<string, any>>({});
+  const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
   const [jsonError, setJsonError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const protoFileInputRef = useRef<HTMLInputElement>(null);
   
   const [environments, setEnvironments] = useState<Environment[]>(() => {
     const saved = localStorage.getItem('environments');
@@ -60,6 +68,13 @@ const App: React.FC = () => {
   const [isEnvModalOpen, setIsEnvModalOpen] = useState(false);
   const [isAddingGroup, setIsAddingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
+  const [parentGroupId, setParentGroupId] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => {
+    const saved = localStorage.getItem('expanded-groups');
+    return saved ? new Set(JSON.parse(saved)) : new Set(['default']);
+  });
+  const [deleteConfirm, setDeleteConfirm] = useState<{ type: 'group' | 'env', id: string, name?: string } | null>(null);
+  const [parsedServices, setParsedServices] = useState<{name: string, methods: string[]}[]>([]);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('theme');
@@ -87,6 +102,68 @@ const App: React.FC = () => {
     localStorage.setItem('api-groups', JSON.stringify(groups));
   }, [groups]);
 
+  useEffect(() => {
+    // @ts-ignore
+    if (window.__TAURI_INTERNALS__ && activeRequest.method === 'gRPC' && activeRequest.proto) {
+      invoke('parse_proto', { proto: activeRequest.proto, protoPath: activeRequest.protoPath })
+        .then(res => setParsedServices(res as any))
+        .catch(err => console.error('Parse error:', err));
+    } else {
+      setParsedServices([]);
+    }
+  }, [activeRequest.proto, activeRequest.protoPath, activeRequest.method]);
+
+  useEffect(() => {
+    localStorage.setItem('expanded-groups', JSON.stringify(Array.from(expandedGroups)));
+  }, [expandedGroups]);
+
+  // Auto-save activeRequest to groups
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (!activeRequest.id || !selectedGroupId) return;
+      
+      setGroups(prevGroups => {
+        const updateRecursively = (items: ApiGroup[]): ApiGroup[] => {
+          return items.map(group => {
+            if (group.id === selectedGroupId) {
+              const reqIndex = group.requests.findIndex(r => r.id === activeRequest.id);
+              if (reqIndex !== -1) {
+                // Check if actually different to avoid unnecessary state updates
+                const current = group.requests[reqIndex];
+                const changed = 
+                  current.name !== activeRequest.name ||
+                  current.method !== activeRequest.method ||
+                  current.url !== activeRequest.url ||
+                  current.body !== activeRequest.body ||
+                  current.service !== activeRequest.service ||
+                  current.grpcMethod !== activeRequest.grpcMethod ||
+                  current.proto !== activeRequest.proto ||
+                  current.protoPath !== activeRequest.protoPath ||
+                  JSON.stringify(current.headers) !== JSON.stringify(activeRequest.headers);
+                
+                if (changed) {
+                  const updatedRequests = [...group.requests];
+                  updatedRequests[reqIndex] = { ...activeRequest };
+                  return { ...group, requests: updatedRequests };
+                }
+              }
+            }
+            if (group.groups) {
+              const updatedSubGroups = updateRecursively(group.groups);
+              if (updatedSubGroups !== group.groups) {
+                return { ...group, groups: updatedSubGroups };
+              }
+            }
+            return group;
+          });
+        };
+        return updateRecursively(prevGroups);
+      });
+    }, 500); // 500ms debounce
+
+    return () => clearTimeout(timer);
+  }, [activeRequest, selectedGroupId]);
+
   const resolveVariables = (str: string) => {
     const activeEnv = environments.find(e => e.id === activeEnvId);
     if (!activeEnv) return str;
@@ -102,10 +179,8 @@ const App: React.FC = () => {
   };
 
   const stripComments = (str: string) => {
-    // Remove single-line comments // ...
-    // This regex is a bit simple but usually works for JSON unless // is in a string
-    // A more robust way would be to parse the string character by character
-    return str.replace(/\/\/.*$/gm, '');
+    // Preserve strings but remove single-line and multi-line comments
+    return str.replace(/("(?:\\.|[^\\"])*")|\/\/.*|\/\*[\s\S]*?\*\//g, (_m, g1) => g1 ? g1 : "");
   };
 
   const validateJson = (val: string) => {
@@ -123,15 +198,37 @@ const App: React.FC = () => {
     }
   };
 
+  const handleCancel = async (id?: string) => {
+    const requestId = id || activeRequest.id;
+    console.log('Attempting to cancel request:', requestId);
+    if (!loadingIds.has(requestId)) return;
+    // @ts-ignore
+    if (window.__TAURI_INTERNALS__) {
+      try {
+        await invoke('cancel_request', { id: requestId });
+        console.log('Cancel command invoked for:', requestId);
+      } catch (err) {
+        console.error('Cancel error:', err);
+      }
+    }
+  };
+
   const handleSend = async () => {
     if (activeRequest.body && !validateJson(activeRequest.body)) return;
     
-    setLoading(true);
-    setResponse(null);
+    const requestId = activeRequest.id;
+    setLoadingIds(prev => new Set(prev).add(requestId));
+    setResponses(prev => ({ ...prev, [requestId]: null }));
+    
     try {
-      const resolvedUrl = resolveVariables(activeRequest.url);
+      let resolvedUrl = resolveVariables(activeRequest.url);
       const resolvedBody = resolveVariables(stripComments(activeRequest.body));
       
+      // Auto-add protocol for gRPC if missing
+      if (activeRequest.method === 'gRPC' && resolvedUrl && !resolvedUrl.startsWith('http')) {
+        resolvedUrl = 'http://' + resolvedUrl;
+      }
+
       const headersObj = activeRequest.headers.reduce((acc, curr) => {
         if (curr.key) {
           acc[resolveVariables(curr.key)] = resolveVariables(curr.value);
@@ -142,14 +239,40 @@ const App: React.FC = () => {
       let responseData;
       // @ts-ignore
       if (window.__TAURI_INTERNALS__) {
-        responseData = await invoke('proxy_request', {
-          req: {
-            method: activeRequest.method,
-            url: resolvedUrl,
-            headers: headersObj,
-            data: resolvedBody ? JSON.parse(resolvedBody) : null,
+        if (activeRequest.method === 'gRPC') {
+          try {
+            const res = await invoke('grpc_request', {
+              req: {
+                id: requestId,
+                url: resolvedUrl,
+                service: activeRequest.service || '',
+                method: activeRequest.grpcMethod || '',
+                proto: activeRequest.proto || '',
+                proto_path: activeRequest.protoPath || null,
+                data: resolvedBody ? JSON.parse(resolvedBody) : {},
+              }
+            });
+            responseData = {
+              status: 200,
+              statusText: 'OK (gRPC)',
+              headers: {},
+              data: res
+            };
+          } catch (invokeErr: any) {
+            // Re-throw to the outer catch but with better formatting
+            throw new Error(typeof invokeErr === 'string' ? invokeErr : (invokeErr.message || JSON.stringify(invokeErr)));
           }
-        });
+        } else {
+          responseData = await invoke('proxy_request', {
+            req: {
+              id: requestId,
+              method: activeRequest.method,
+              url: resolvedUrl,
+              headers: headersObj,
+              data: resolvedBody ? JSON.parse(resolvedBody) : null,
+            }
+          });
+        }
       } else {
         const res = await axios.post('http://localhost:3001/api/proxy', {
           method: activeRequest.method,
@@ -159,67 +282,220 @@ const App: React.FC = () => {
         });
         responseData = res.data;
       }
-      setResponse(responseData);
+      setResponses(prev => ({ ...prev, [requestId]: responseData }));
     } catch (err: any) {
-      setResponse({ 
-        status: err.response?.status || 500,
-        statusText: err.response?.statusText || 'Error',
-        data: err.response?.data?.error || err.message 
-      });
+      setResponses(prev => ({ 
+        ...prev, 
+        [requestId]: { 
+          status: err.response?.status || 500,
+          statusText: err.response?.statusText || 'Error',
+          data: err.response?.data?.error || err.message || 'Unknown Error'
+        }
+      }));
     } finally {
-      setLoading(false);
+      setLoadingIds(prev => {
+        const next = new Set(prev);
+        next.delete(requestId);
+        return next;
+      });
     }
   };
 
   const saveRequest = () => {
-    const newGroups = groups.map(group => ({
-      ...group,
-      requests: group.requests.filter(r => r.id !== activeRequest.id)
-    }));
+    const updateGroupsRecursively = (items: ApiGroup[]): ApiGroup[] => {
+      return items.map(group => {
+        let updatedRequests = group.requests.filter(r => r.id !== activeRequest.id);
+        if (group.id === selectedGroupId) {
+          updatedRequests.push({ ...activeRequest });
+        }
+        return {
+          ...group,
+          requests: updatedRequests,
+          groups: group.groups ? updateGroupsRecursively(group.groups) : undefined
+        };
+      });
+    };
 
-    const groupIndex = newGroups.findIndex(g => g.id === selectedGroupId);
-    if (groupIndex === -1) return;
-
-    newGroups[groupIndex].requests.push({ ...activeRequest });
-    setGroups(newGroups);
+    setGroups(updateGroupsRecursively(groups));
   };
 
-  const addGroup = () => {
+  const addGroup = (parentId: string | null = null) => {
     setNewGroupName('');
+    setParentGroupId(parentId);
     setIsAddingGroup(true);
+  };
+
+  const addRequest = (groupId: string) => {
+    const newReq: ApiRequest = {
+      id: Date.now().toString(),
+      name: 'New Request',
+      method: 'GET',
+      url: '',
+      headers: [{ key: 'Content-Type', value: 'application/json' }],
+      body: '',
+    };
+
+    const updateRecursively = (items: ApiGroup[]): ApiGroup[] => {
+      return items.map(group => {
+        if (group.id === groupId) {
+          return {
+            ...group,
+            requests: [...group.requests, newReq]
+          };
+        }
+        if (group.groups) {
+          return {
+            ...group,
+            groups: updateRecursively(group.groups)
+          };
+        }
+        return group;
+      });
+    };
+
+    setGroups(updateRecursively(groups));
+    setActiveRequest(newReq);
+    setSelectedGroupId(groupId);
+    setExpandedGroups(prev => new Set(prev).add(groupId));
   };
 
   const handleAddGroup = () => {
     if (newGroupName.trim()) {
-      const newGroup = { id: Date.now().toString(), name: newGroupName.trim(), requests: [] };
-      setGroups([...groups, newGroup]);
+      const newGroup: ApiGroup = { id: Date.now().toString(), name: newGroupName.trim(), requests: [] };
+      
+      if (parentGroupId) {
+        const updateGroupsRecursively = (items: ApiGroup[]): ApiGroup[] => {
+          return items.map(group => {
+            if (group.id === parentGroupId) {
+              return {
+                ...group,
+                groups: [...(group.groups || []), newGroup]
+              };
+            }
+            if (group.groups) {
+              return {
+                ...group,
+                groups: updateGroupsRecursively(group.groups)
+              };
+            }
+            return group;
+          });
+        };
+        setGroups(updateGroupsRecursively(groups));
+        setExpandedGroups(prev => new Set(prev).add(parentGroupId));
+      } else {
+        setGroups([...groups, newGroup]);
+      }
+      
       setSelectedGroupId(newGroup.id);
       setNewGroupName('');
       setIsAddingGroup(false);
+      setParentGroupId(null);
     }
   };
 
   const deleteGroup = (id: string) => {
-    if (confirm('Delete this group and all its requests?')) {
-      setGroups(groups.filter(g => g.id !== id));
+    setDeleteConfirm({ type: 'group', id });
+  };
+
+  const handleConfirmDelete = () => {
+    if (!deleteConfirm) return;
+
+    if (deleteConfirm.type === 'group') {
+      const deleteRecursively = (items: ApiGroup[]): ApiGroup[] => {
+        return items
+          .filter(group => group.id !== deleteConfirm.id)
+          .map(group => ({
+            ...group,
+            groups: group.groups ? deleteRecursively(group.groups) : undefined
+          }));
+      };
+      setGroups(deleteRecursively(groups));
+    } else if (deleteConfirm.type === 'env') {
+      if (deleteConfirm.id === 'no-env') return;
+      const newEnvs = environments.filter(e => e.id !== deleteConfirm.id);
+      setEnvironments(newEnvs);
+      setActiveEnvId(newEnvs[0].id);
     }
+    setDeleteConfirm(null);
+  };
+
+  const toggleGroup = (id: string) => {
+    setExpandedGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
   const duplicateRequest = (groupId: string, request: ApiRequest) => {
-    const newGroups = [...groups];
-    const groupIndex = newGroups.findIndex(g => g.id === groupId);
-    if (groupIndex === -1) return;
-
     const newRequest = {
       ...request,
       id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
       name: `${request.name} (Copy)`
     };
 
-    newGroups[groupIndex].requests.push(newRequest);
-    setGroups(newGroups);
+    const updateRecursively = (items: ApiGroup[]): ApiGroup[] => {
+      return items.map(group => {
+        if (group.id === groupId) {
+          return {
+            ...group,
+            requests: [...group.requests, newRequest]
+          };
+        }
+        if (group.groups) {
+          return {
+            ...group,
+            groups: updateRecursively(group.groups)
+          };
+        }
+        return group;
+      });
+    };
+
+    setGroups(updateRecursively(groups));
     setActiveRequest(newRequest);
     setSelectedGroupId(groupId);
+  };
+
+  const moveRequest = (requestId: string, targetGroupId: string) => {
+    let movedRequest: ApiRequest | null = null;
+
+    // First, find and remove the request from its current location
+    const removeFromOldGroup = (items: ApiGroup[]): ApiGroup[] => {
+      return items.map(group => {
+        const found = group.requests.find(r => r.id === requestId);
+        if (found) {
+          movedRequest = found;
+          return { ...group, requests: group.requests.filter(r => r.id !== requestId) };
+        }
+        if (group.groups) {
+          return { ...group, groups: removeFromOldGroup(group.groups) };
+        }
+        return group;
+      });
+    };
+
+    const groupsWithoutRequest = removeFromOldGroup(groups);
+
+    if (!movedRequest) return;
+
+    // Then, add it to the target group
+    const addToNewGroup = (items: ApiGroup[]): ApiGroup[] => {
+      return items.map(group => {
+        if (group.id === targetGroupId) {
+          return { ...group, requests: [...group.requests, movedRequest!] };
+        }
+        if (group.groups) {
+          return { ...group, groups: addToNewGroup(group.groups) };
+        }
+        return group;
+      });
+    };
+
+    setGroups(addToNewGroup(groupsWithoutRequest));
+    setSelectedGroupId(targetGroupId);
   };
 
   const copyAsCurl = () => {
@@ -301,6 +577,39 @@ const App: React.FC = () => {
     reader.readAsText(file);
     // Reset file input
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleProtoImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      if (content) {
+        setActiveRequest({ ...activeRequest, proto: content });
+      }
+    };
+    reader.readAsText(file);
+    if (protoFileInputRef.current) protoFileInputRef.current.value = '';
+  };
+
+  const handlePickProtoFile = async () => {
+    try {
+      const selected = await open({
+        filters: [{ name: 'Protocol Buffer', extensions: ['proto'] }]
+      });
+      if (selected && typeof selected === 'string') {
+        const content = await readTextFile(selected);
+        setActiveRequest({ 
+          ...activeRequest, 
+          proto: content, 
+          protoPath: selected 
+        });
+      }
+    } catch (err) {
+      console.error('Failed to open file:', err);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -396,7 +705,7 @@ const App: React.FC = () => {
               <Upload size={18} />
             </button>
             <button 
-              onClick={addGroup}
+              onClick={() => addGroup()}
               className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
               title="New Group"
             >
@@ -410,6 +719,9 @@ const App: React.FC = () => {
                 url: '',
                 headers: [{ key: 'Content-Type', value: 'application/json' }],
                 body: '',
+                service: '',
+                grpcMethod: '',
+                proto: '',
               })}
               className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
               title="New Request"
@@ -445,7 +757,7 @@ const App: React.FC = () => {
             </select>
           </div>
 
-          {isAddingGroup && (
+          {isAddingGroup && !parentGroupId && (
             <div className="mb-4 p-2 bg-gray-50 dark:bg-gray-800 rounded border border-blue-500">
               <input
                 autoFocus
@@ -478,64 +790,34 @@ const App: React.FC = () => {
             </div>
           )}
 
-          {groups.map(group => (
-            <div key={group.id} className="mb-4">
-              <div className="flex items-center justify-between text-gray-500 dark:text-gray-400 mb-2 font-medium">
-                <span className="flex items-center gap-2 truncate">
-                  <Folder size={16} />
-                  {group.name}
-                </span>
-                {group.id !== 'default' && (
-                  <button onClick={() => deleteGroup(group.id)} className="hover:text-red-500 dark:hover:text-red-400">
-                    <Trash2 size={12} />
-                  </button>
-                )}
-              </div>
-              <div className="ml-4 space-y-1">
-                {group.requests.map(req => (
-                  <div 
-                    key={req.id}
-                    onClick={() => {
-                      setActiveRequest(req);
-                      setSelectedGroupId(group.id);
-                    }}
-                    className={`cursor-pointer p-2 rounded text-sm flex justify-between items-center ${activeRequest.id === req.id ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-800'}`}
-                  >
-                    <span className="truncate mr-2">
-                      <span className={`text-[10px] font-bold mr-2 w-8 inline-block ${
-                        req.method === 'GET' ? 'text-green-600 dark:text-green-400' : 
-                        req.method === 'POST' ? 'text-yellow-600 dark:text-yellow-400' : 
-                        req.method === 'PUT' ? 'text-blue-600 dark:text-blue-400' :
-                        req.method === 'DELETE' ? 'text-red-600 dark:text-red-400' :
-                        'text-gray-500 dark:text-gray-400'
-                      }`}>{req.method}</span>
-                      {req.name}
-                    </span>
-                    <div className="flex gap-1">
-                      <button onClick={(e) => {
-                        e.stopPropagation();
-                        duplicateRequest(group.id, req);
-                      }} className="text-gray-400 hover:text-blue-500">
-                        <Copy size={12} />
-                      </button>
-                      <button onClick={(e) => {
-                        e.stopPropagation();
-                        const newGroups = [...groups];
-                        const gIdx = newGroups.findIndex(g => g.id === group.id);
-                        newGroups[gIdx].requests = newGroups[gIdx].requests.filter(r => r.id !== req.id);
-                        setGroups(newGroups);
-                      }} className="text-gray-400 hover:text-red-500 dark:hover:text-red-400">
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {group.requests.length === 0 && (
-                  <div className="text-xs text-gray-400 dark:text-gray-600 italic ml-2">No requests yet</div>
-                )}
-              </div>
-            </div>
-          ))}
+          <div className="space-y-1">
+            {groups.map(group => (
+              <GroupItem 
+                key={group.id}
+                group={group}
+                activeRequest={activeRequest}
+                setActiveRequest={setActiveRequest}
+                selectedGroupId={selectedGroupId}
+                setSelectedGroupId={setSelectedGroupId}
+                expandedGroups={expandedGroups}
+                toggleGroup={toggleGroup}
+                addGroup={addGroup}
+                addRequest={addRequest}
+                deleteGroup={deleteGroup}
+                duplicateRequest={duplicateRequest}
+                moveRequest={moveRequest}
+                setGroups={setGroups}
+                groups={groups}
+                isAddingGroup={isAddingGroup}
+                parentGroupId={parentGroupId}
+                newGroupName={newGroupName}
+                setNewGroupName={setNewGroupName}
+                handleAddGroup={handleAddGroup}
+                setIsAddingGroup={setIsAddingGroup}
+                loadingIds={loadingIds}
+              />
+            ))}
+          </div>
         </div>
       </div>
 
@@ -553,6 +835,7 @@ const App: React.FC = () => {
             <option>PUT</option>
             <option>DELETE</option>
             <option>PATCH</option>
+            <option>gRPC</option>
           </select>
           <input 
             type="text" 
@@ -561,14 +844,24 @@ const App: React.FC = () => {
             onChange={(e) => setActiveRequest({...activeRequest, url: e.target.value})}
             className="flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-4 py-2 outline-none focus:border-blue-500 text-sm"
           />
-          <button 
-            onClick={handleSend}
-            disabled={loading || !activeRequest.url}
-            className="bg-blue-600 hover:bg-blue-700 px-6 py-2 rounded font-medium flex items-center gap-2 disabled:opacity-50 text-white text-sm"
-          >
-            {loading ? 'Sending...' : 'Send'}
-            <Send size={16} />
-          </button>
+          {loadingIds.has(activeRequest.id) ? (
+            <button 
+              onClick={() => handleCancel(activeRequest.id)}
+              className="bg-red-600 hover:bg-red-700 px-6 py-2 rounded font-medium flex items-center gap-2 text-white text-sm"
+            >
+              Cancel
+              <X size={16} />
+            </button>
+          ) : (
+            <button 
+              onClick={handleSend}
+              disabled={!activeRequest.url}
+              className="bg-blue-600 hover:bg-blue-700 px-6 py-2 rounded font-medium flex items-center gap-2 disabled:opacity-50 text-white text-sm"
+            >
+              Send
+              <Send size={16} />
+            </button>
+          )}
           <button 
             onClick={copyAsCurl}
             className="border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 p-2 rounded text-sm flex items-center gap-1"
@@ -610,6 +903,88 @@ const App: React.FC = () => {
                 </select>
               </div>
             </div>
+
+            {activeRequest.method === 'gRPC' && (
+              <div className="space-y-4 p-4 bg-blue-50/30 dark:bg-blue-900/10 rounded-lg border border-blue-100 dark:border-blue-900/30">
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase mb-2 block">Service Name</label>
+                    {parsedServices.length > 0 ? (
+                      <select 
+                        value={activeRequest.service || ''}
+                        onChange={(e) => setActiveRequest({...activeRequest, service: e.target.value, grpcMethod: ''})}
+                        className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-3 py-1 text-sm outline-none focus:border-blue-500"
+                      >
+                        <option value="">Select Service</option>
+                        {parsedServices.map(s => <option key={s.name} value={s.name}>{s.name}</option>)}
+                      </select>
+                    ) : (
+                      <input 
+                        placeholder="e.g. helloworld.Greeter"
+                        value={activeRequest.service || ''}
+                        onChange={(e) => setActiveRequest({...activeRequest, service: e.target.value})}
+                        className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-3 py-1 text-sm outline-none focus:border-blue-500"
+                      />
+                    )}
+                  </div>
+                  <div>
+                    <label className="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase mb-2 block">Method Name</label>
+                    {activeRequest.service && parsedServices.find(s => s.name === activeRequest.service) ? (
+                      <select 
+                        value={activeRequest.grpcMethod || ''}
+                        onChange={(e) => setActiveRequest({...activeRequest, grpcMethod: e.target.value})}
+                        className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-3 py-1 text-sm outline-none focus:border-blue-500"
+                      >
+                        <option value="">Select Method</option>
+                        {parsedServices.find(s => s.name === activeRequest.service)?.methods.map(m => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input 
+                        placeholder="e.g. SayHello"
+                        value={activeRequest.grpcMethod || ''}
+                        onChange={(e) => setActiveRequest({...activeRequest, grpcMethod: e.target.value})}
+                        className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-3 py-1 text-sm outline-none focus:border-blue-500"
+                      />
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="flex justify-between items-center mb-2">
+                    <label className="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase block">Proto Definition</label>
+                    <input 
+                      type="file" 
+                      ref={protoFileInputRef} 
+                      onChange={handleProtoImport} 
+                      accept=".proto" 
+                      className="hidden" 
+                    />
+                    <button 
+                      onClick={() => {
+                        // @ts-ignore
+                        if (window.__TAURI_INTERNALS__) handlePickProtoFile();
+                        else protoFileInputRef.current?.click();
+                      }}
+                      className="text-[10px] bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 px-2 py-0.5 rounded hover:bg-blue-200 dark:hover:bg-blue-900/60 transition-colors flex items-center gap-1"
+                    >
+                      <Upload size={10} /> {activeRequest.protoPath ? 'Change File' : 'Load File'}
+                    </button>
+                  </div>
+                  {activeRequest.protoPath && (
+                    <div className="text-[10px] text-gray-400 mb-2 truncate" title={activeRequest.protoPath}>
+                      Path: {activeRequest.protoPath}
+                    </div>
+                  )}
+                  <textarea 
+                    placeholder="syntax = 'proto3'; ..."
+                    value={activeRequest.proto || ''}
+                    onChange={(e) => setActiveRequest({...activeRequest, proto: e.target.value, protoPath: ''})}
+                    className="w-full h-32 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-2 font-mono text-xs outline-none focus:border-blue-500 resize-none"
+                  />
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">Headers</label>
@@ -702,15 +1077,15 @@ const App: React.FC = () => {
 
           <div className="w-1/2 p-4 flex flex-col overflow-hidden bg-gray-100 dark:bg-gray-950">
             <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">Response</label>
-            {response ? (
+            {responses[activeRequest.id] ? (
               <div className="flex-1 flex flex-col overflow-hidden">
                 <div className="flex justify-between items-center mb-2">
-                  <span className={`text-sm font-bold ${response.status < 400 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                    Status: {response.status} {response.statusText}
+                  <span className={`text-sm font-bold ${responses[activeRequest.id].status < 400 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
+                    Status: {responses[activeRequest.id].status} {responses[activeRequest.id].statusText}
                   </span>
                   <button 
                     onClick={() => {
-                      navigator.clipboard.writeText(JSON.stringify(response.data, null, 2));
+                      navigator.clipboard.writeText(JSON.stringify(responses[activeRequest.id].data, null, 2));
                       alert('Response copied to clipboard!');
                     }}
                     className="text-xs text-gray-500 hover:text-blue-500 flex items-center gap-1 bg-gray-50 dark:bg-gray-800 px-2 py-1 rounded border border-gray-200 dark:border-gray-700"
@@ -719,12 +1094,12 @@ const App: React.FC = () => {
                   </button>
                 </div>
                 <div className="flex-1 overflow-auto bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-3 font-mono text-sm">
-                  <JsonView data={response.data} />
+                  <JsonView data={responses[activeRequest.id].data} />
                 </div>
               </div>
             ) : (
               <div className="flex-1 flex items-center justify-center text-gray-400 dark:text-gray-600 italic">
-                {loading ? 'Sending request...' : 'Enter URL and click Send to see response'}
+                {loadingIds.has(activeRequest.id) ? 'Sending request...' : 'Enter URL and click Send to see response'}
               </div>
             )}
           </div>
@@ -736,6 +1111,15 @@ const App: React.FC = () => {
         onClose={() => setIsEnvModalOpen(false)}
         environments={environments}
         setEnvironments={setEnvironments}
+        setDeleteConfirm={setDeleteConfirm}
+      />
+
+      <ConfirmDeleteModal 
+        isOpen={!!deleteConfirm}
+        onClose={() => setDeleteConfirm(null)}
+        onConfirm={handleConfirmDelete}
+        title={`Delete ${deleteConfirm?.type === 'group' ? 'Group' : 'Environment'}`}
+        message={`Are you sure you want to delete this ${deleteConfirm?.type === 'group' ? 'group and all its contents' : 'environment'}? This action cannot be undone.`}
       />
     </div>
   );
@@ -746,7 +1130,8 @@ const EnvironmentModal: React.FC<{
   onClose: () => void;
   environments: Environment[];
   setEnvironments: (envs: Environment[]) => void;
-}> = ({ isOpen, onClose, environments, setEnvironments }) => {
+  setDeleteConfirm: (val: { type: 'group' | 'env', id: string } | null) => void;
+}> = ({ isOpen, onClose, environments, setEnvironments, setDeleteConfirm }) => {
   const [selectedId, setSelectedId] = useState<string>(environments[0]?.id);
   const selectedEnv = environments.find(e => e.id === selectedId);
   const [isAddingEnv, setIsAddingEnv] = useState(false);
@@ -766,11 +1151,7 @@ const EnvironmentModal: React.FC<{
 
   const deleteEnv = (id: string) => {
     if (id === 'no-env') return;
-    if (confirm('Delete this environment?')) {
-      const newEnvs = environments.filter(e => e.id !== id);
-      setEnvironments(newEnvs);
-      setSelectedId(newEnvs[0].id);
-    }
+    setDeleteConfirm({ type: 'env', id });
   };
 
   const updateEnv = (updated: Environment) => {
@@ -932,6 +1313,237 @@ const JsonView: React.FC<{ data: any }> = ({ data }) => {
       className="text-sm leading-relaxed break-words whitespace-pre-wrap"
       dangerouslySetInnerHTML={{ __html: formatJson(data) }}
     />
+  );
+};
+
+const GroupItem: React.FC<{
+  group: ApiGroup;
+  activeRequest: ApiRequest;
+  setActiveRequest: (req: ApiRequest) => void;
+  selectedGroupId: string;
+  setSelectedGroupId: (id: string) => void;
+  expandedGroups: Set<string>;
+  toggleGroup: (id: string) => void;
+  addGroup: (parentId: string) => void;
+  addRequest: (groupId: string) => void;
+  deleteGroup: (id: string) => void;
+  duplicateRequest: (groupId: string, req: ApiRequest) => void;
+  moveRequest: (requestId: string, targetGroupId: string) => void;
+  setGroups: React.Dispatch<React.SetStateAction<ApiGroup[]>>;
+  groups: ApiGroup[];
+  isAddingGroup: boolean;
+  parentGroupId: string | null;
+  newGroupName: string;
+  setNewGroupName: (name: string) => void;
+  handleAddGroup: () => void;
+  setIsAddingGroup: (val: boolean) => void;
+  loadingIds: Set<string>;
+}> = ({ 
+  group, activeRequest, setActiveRequest, selectedGroupId, setSelectedGroupId, 
+  expandedGroups, toggleGroup, addGroup, addRequest, deleteGroup, duplicateRequest, 
+  moveRequest, setGroups, groups, isAddingGroup, parentGroupId, newGroupName, 
+  setNewGroupName, handleAddGroup, setIsAddingGroup, loadingIds
+}) => {
+  const isExpanded = expandedGroups.has(group.id);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  return (
+    <div 
+      className="mb-1"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={() => setIsDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        const requestId = e.dataTransfer.getData('requestId');
+        if (requestId) {
+          moveRequest(requestId, group.id);
+        }
+      }}
+    >
+      <div className={`flex items-center justify-between p-2 rounded cursor-pointer group/item ${selectedGroupId === group.id ? 'bg-blue-50/50 dark:bg-blue-900/20' : 'hover:bg-gray-100 dark:hover:bg-gray-800'} ${isDragOver ? 'border-2 border-dashed border-blue-500 bg-blue-50/30' : ''}`}>
+        <div className="flex items-center gap-1 flex-1 truncate" onClick={() => { toggleGroup(group.id); setSelectedGroupId(group.id); }}>
+          <span className="text-gray-400">
+            {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </span>
+          <Folder size={16} className={selectedGroupId === group.id ? 'text-blue-500' : 'text-gray-400'} />
+          <span className={`text-sm truncate ${selectedGroupId === group.id ? 'text-blue-600 dark:text-blue-400 font-medium' : 'text-gray-700 dark:text-gray-300'}`}>
+            {group.name}
+          </span>
+        </div>
+        <div className="flex gap-1 opacity-0 group-hover/item:opacity-100 transition-opacity">
+          <button 
+            onClick={(e) => { e.stopPropagation(); addRequest(group.id); }} 
+            className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-green-500"
+            title="Add Request"
+          >
+            <Plus size={12} />
+          </button>
+          <button 
+            onClick={(e) => { e.stopPropagation(); addGroup(group.id); }} 
+            className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-blue-500"
+            title="Add Sub-group"
+          >
+            <FolderPlus size={12} />
+          </button>
+          {group.id !== 'default' && (
+            <button 
+              onClick={(e) => { e.stopPropagation(); deleteGroup(group.id); }} 
+              className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-red-500"
+              title="Delete Group"
+            >
+              <Trash2 size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isExpanded && (
+        <div className="ml-4 border-l border-gray-100 dark:border-gray-800 pl-2 mt-1 space-y-1">
+          {isAddingGroup && parentGroupId === group.id && (
+            <div className="p-2 bg-gray-50 dark:bg-gray-800 rounded border border-blue-500">
+              <input
+                autoFocus
+                placeholder="Sub-group Name"
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleAddGroup();
+                  if (e.key === 'Escape') setIsAddingGroup(false);
+                }}
+                className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none"
+              />
+            </div>
+          )}
+
+          {group.groups?.map(subGroup => (
+            <GroupItem 
+              key={subGroup.id}
+              group={subGroup}
+              activeRequest={activeRequest}
+              setActiveRequest={setActiveRequest}
+              selectedGroupId={selectedGroupId}
+              setSelectedGroupId={setSelectedGroupId}
+              expandedGroups={expandedGroups}
+              toggleGroup={toggleGroup}
+              addGroup={addGroup}
+              addRequest={addRequest}
+              deleteGroup={deleteGroup}
+              duplicateRequest={duplicateRequest}
+              moveRequest={moveRequest}
+              setGroups={setGroups}
+              groups={groups}
+              isAddingGroup={isAddingGroup}
+              parentGroupId={parentGroupId}
+              newGroupName={newGroupName}
+              setNewGroupName={setNewGroupName}
+              handleAddGroup={handleAddGroup}
+              setIsAddingGroup={setIsAddingGroup}
+              loadingIds={loadingIds}
+            />
+          ))}
+
+          {group.requests.map(req => (
+            <div 
+              key={req.id}
+              draggable={true}
+              onDragStart={(e) => {
+                e.dataTransfer.setData('requestId', req.id);
+                e.dataTransfer.effectAllowed = 'move';
+              }}
+              onClick={() => {
+                setActiveRequest(req);
+                setSelectedGroupId(group.id);
+              }}
+              className={`cursor-pointer p-2 rounded text-xs flex justify-between items-center group/req ${activeRequest.id === req.id ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-400'}`}
+            >
+              <span className="truncate mr-2 flex items-center">
+                {loadingIds.has(req.id) ? (
+                  <span className="animate-spin mr-2 text-blue-400">
+                    <Settings size={10} />
+                  </span>
+                ) : (
+                  <span className={`text-[9px] font-bold mr-2 w-8 inline-block ${
+                    activeRequest.id === req.id ? 'text-white' :
+                    req.method === 'GET' ? 'text-green-600 dark:text-green-400' : 
+                    req.method === 'POST' ? 'text-yellow-600 dark:text-yellow-400' : 
+                    req.method === 'PUT' ? 'text-blue-600 dark:text-blue-400' :
+                    req.method === 'DELETE' ? 'text-red-600 dark:text-red-400' :
+                    'text-gray-500 dark:text-gray-400'
+                  }`}>{req.method}</span>
+                )}
+                <span className="truncate">{req.name}</span>
+              </span>
+              <div className="flex gap-1 opacity-0 group-hover/req:opacity-100 transition-opacity">
+                <button onClick={(e) => {
+                  e.stopPropagation();
+                  duplicateRequest(group.id, req);
+                }} className={`${activeRequest.id === req.id ? 'text-blue-200 hover:text-white' : 'text-gray-400 hover:text-blue-500'}`}>
+                  <Copy size={10} />
+                </button>
+                <button onClick={(e) => {
+                  e.stopPropagation();
+                  const updateRecursively = (items: ApiGroup[]): ApiGroup[] => {
+                    return items.map(g => {
+                      if (g.id === group.id) {
+                        return { ...g, requests: g.requests.filter(r => r.id !== req.id) };
+                      }
+                      if (g.groups) {
+                        return { ...g, groups: updateRecursively(g.groups) };
+                      }
+                      return g;
+                    });
+                  };
+                  setGroups(updateRecursively(groups));
+                }} className={`${activeRequest.id === req.id ? 'text-blue-200 hover:text-white' : 'text-gray-400 hover:text-red-500'}`}>
+                  <Trash2 size={10} />
+                </button>
+              </div>
+            </div>
+          ))}
+          
+          {(!group.requests.length && !group.groups?.length) && (
+            <div className="text-[10px] text-gray-400 dark:text-gray-600 italic ml-2">Empty</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const ConfirmDeleteModal: React.FC<{
+  isOpen: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+  title: string;
+  message: string;
+}> = ({ isOpen, onClose, onConfirm, title, message }) => {
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4">
+      <div className="bg-white dark:bg-gray-900 w-full max-w-sm rounded-lg shadow-xl p-6">
+        <h2 className="text-lg font-bold mb-2">{title}</h2>
+        <p className="text-sm text-gray-500 dark:text-gray-400 mb-6">{message}</p>
+        <div className="flex justify-end gap-3">
+          <button 
+            onClick={onClose}
+            className="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded"
+          >
+            Cancel
+          </button>
+          <button 
+            onClick={() => { onConfirm(); onClose(); }}
+            className="px-4 py-2 text-sm font-medium bg-red-600 hover:bg-red-700 text-white rounded"
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+    </div>
   );
 };
 
