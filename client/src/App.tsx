@@ -87,6 +87,15 @@ const App: React.FC = () => {
     return (saved as 'light' | 'dark') || 'dark';
   });
 
+  const [autocomplete, setAutocomplete] = useState<{
+    visible: boolean;
+    x: number;
+    y: number;
+    filter: string;
+    target: 'url' | 'body' | { type: 'header', index: number, field: 'key' | 'value' };
+    index: number;
+  }>({ visible: false, x: 0, y: 0, filter: '', target: 'url', index: 0 });
+
   useEffect(() => {
     localStorage.setItem('theme', theme);
     if (theme === 'dark') {
@@ -481,6 +490,111 @@ const App: React.FC = () => {
     });
   };
 
+  const getCaretCoordinates = (element: HTMLTextAreaElement | HTMLInputElement, position: number) => {
+    const div = document.createElement('div');
+    const style = window.getComputedStyle(element);
+    const properties = [
+      'direction', 'boxSizing', 'width', 'height', 'overflowX', 'overflowY',
+      'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'borderStyle',
+      'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+      'fontStyle', 'fontVariant', 'fontWeight', 'fontStretch', 'fontSize', 'fontSizeAdjust', 'lineHeight', 'fontFamily',
+      'textAlign', 'textTransform', 'textIndent', 'textDecoration', 'letterSpacing', 'wordSpacing', 'tabSize', 'MozTabSize'
+    ];
+
+    div.style.position = 'absolute';
+    div.style.visibility = 'hidden';
+    div.style.whiteSpace = 'pre-wrap';
+    div.style.wordWrap = 'break-word';
+
+    properties.forEach(prop => {
+      // @ts-ignore
+      div.style[prop] = style[prop];
+    });
+
+    div.textContent = element.value.substring(0, position);
+    
+    if (element.nodeName === 'INPUT') div.style.whiteSpace = 'pre';
+
+    const span = document.createElement('span');
+    span.textContent = element.value.substring(position) || '.';
+    div.appendChild(span);
+
+    document.body.appendChild(div);
+    const { offsetLeft: left, offsetTop: top } = span;
+    const rect = element.getBoundingClientRect();
+    document.body.removeChild(div);
+
+    return {
+      top: rect.top + top - element.scrollTop,
+      left: rect.left + left - element.scrollLeft
+    };
+  };
+
+  const checkAutocomplete = (text: string, cursor: number, target: 'url' | 'body' | { type: 'header', index: number, field: 'key' | 'value' }) => {
+    const before = text.substring(0, cursor);
+    const match = before.match(/\{\{([^{}]*)$/);
+    if (match) {
+      const activeEl = document.activeElement as HTMLTextAreaElement | HTMLInputElement;
+      const coords = activeEl ? getCaretCoordinates(activeEl, cursor) : { top: 0, left: 0 };
+      
+      setAutocomplete(prev => ({
+        ...prev,
+        visible: true,
+        filter: match[1],
+        target,
+        index: 0,
+        x: coords.left,
+        y: coords.top + 20 // Offset slightly below line
+      }));
+    } else {
+      setAutocomplete(prev => ({ ...prev, visible: false }));
+    }
+  };
+
+  const getSuggestions = () => {
+    const activeEnv = environments.find(e => e.id === activeEnvId);
+    if (!activeEnv) return [];
+    return activeEnv.variables
+      .filter(v => v.key && v.key.toLowerCase().includes(autocomplete.filter.toLowerCase()))
+      .map(v => v.key);
+  };
+
+  const applySuggestion = (suggestion: string) => {
+    const target = autocomplete.target;
+    const insertText = suggestion + '}}';
+    
+    const updateText = (current: string, cursor: number) => {
+      const before = current.substring(0, cursor);
+      const after = current.substring(cursor);
+      const lastBraces = before.lastIndexOf('{{');
+      if (lastBraces === -1) return current;
+      return current.substring(0, lastBraces) + '{{' + insertText + after;
+    };
+
+    if (target === 'url') {
+      const input = document.querySelector('input[placeholder="https://api.example.com/data"]') as HTMLInputElement;
+      const cursor = input?.selectionStart || 0;
+      setActiveRequest(prev => ({ ...prev, url: updateText(prev.url, cursor) }));
+      setTimeout(() => input?.focus(), 0);
+    } else if (target === 'body') {
+      const textarea = document.querySelector('textarea[spellcheck="false"]') as HTMLTextAreaElement;
+      const cursor = textarea?.selectionStart || 0;
+      setActiveRequest(prev => ({ ...prev, body: updateText(prev.body, cursor) }));
+      setTimeout(() => textarea?.focus(), 0);
+    } else if (typeof target === 'object' && target.type === 'header') {
+      const newHeaders = [...activeRequest.headers];
+      const h = newHeaders[target.index];
+      const field = target.field;
+      const text = h[field] || '';
+      const lastBraces = text.lastIndexOf('{{');
+      if (lastBraces !== -1) {
+        newHeaders[target.index] = { ...h, [field]: text.substring(0, lastBraces) + '{{' + insertText };
+        setActiveRequest(prev => ({ ...prev, headers: newHeaders }));
+      }
+    }
+    setAutocomplete(prev => ({ ...prev, visible: false }));
+  };
+
   const duplicateRequest = (groupId: string, request: ApiRequest) => {
     const newRequest = {
       ...request,
@@ -726,9 +840,34 @@ const App: React.FC = () => {
     }
   };
 
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>, _target: 'url' | 'body' | { type: 'header', index: number, field: 'key' | 'value' }) => {
+    if (autocomplete.visible) {
+      const suggestions = getSuggestions();
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setAutocomplete(prev => ({ ...prev, index: (prev.index + 1) % (suggestions.length || 1) }));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setAutocomplete(prev => ({ ...prev, index: (prev.index - 1 + (suggestions.length || 1)) % (suggestions.length || 1) }));
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        if (suggestions.length > 0) {
+          e.preventDefault();
+          applySuggestion(suggestions[autocomplete.index]);
+        }
+      } else if (e.key === 'Escape') {
+        setAutocomplete(prev => ({ ...prev, visible: false }));
+      }
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const target = e.target as HTMLTextAreaElement;
     const { selectionStart, selectionEnd, value } = target;
+
+    if (autocomplete.visible) {
+      handleInputKeyDown(e, 'body');
+      if (e.defaultPrevented) return;
+    }
 
     if ((e.metaKey || e.ctrlKey) && e.key === '/') {
       e.preventDefault();
@@ -1023,7 +1162,11 @@ const App: React.FC = () => {
             type="text" 
             placeholder="https://api.example.com/data"
             value={activeRequest.url}
-            onChange={(e) => setActiveRequest({...activeRequest, url: e.target.value})}
+            onChange={(e) => {
+              setActiveRequest({...activeRequest, url: e.target.value});
+              checkAutocomplete(e.target.value, e.target.selectionStart || 0, 'url');
+            }}
+            onKeyDown={(e) => handleInputKeyDown(e, 'url')}
             className="flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-4 py-2 outline-none focus:border-blue-500 text-sm"
           />
           {loadingIds.has(activeRequest.id) ? (
@@ -1207,7 +1350,9 @@ const App: React.FC = () => {
                         const newHeaders = [...activeRequest.headers];
                         newHeaders[i].key = e.target.value;
                         setActiveRequest({...activeRequest, headers: newHeaders});
+                        checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'key' });
                       }}
+                      onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'key' })}
                       className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
                     />
                     <input 
@@ -1217,7 +1362,9 @@ const App: React.FC = () => {
                         const newHeaders = [...activeRequest.headers];
                         newHeaders[i].value = e.target.value;
                         setActiveRequest({...activeRequest, headers: newHeaders});
+                        checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'value' });
                       }}
+                      onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'value' })}
                       className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
                     />
                     <button onClick={() => {
@@ -1262,6 +1409,7 @@ const App: React.FC = () => {
                   onChange={(e) => {
                     setActiveRequest({...activeRequest, body: e.target.value});
                     validateJson(e.target.value);
+                    checkAutocomplete(e.target.value, e.target.selectionStart, 'body');
                   }}
                   onKeyDown={handleKeyDown}
                   onScroll={handleScroll}
@@ -1354,6 +1502,49 @@ const App: React.FC = () => {
         title={`Delete ${deleteConfirm?.type === 'group' ? 'Group' : 'Environment'}`}
         message={`Are you sure you want to delete this ${deleteConfirm?.type === 'group' ? 'group and all its contents' : 'environment'}? This action cannot be undone.`}
       />
+
+      {autocomplete.visible && (
+        <AutocompleteDropdown 
+          suggestions={getSuggestions()} 
+          activeIndex={autocomplete.index}
+          onSelect={applySuggestion}
+          target={autocomplete.target}
+          x={autocomplete.x}
+          y={autocomplete.y}
+        />
+      )}
+    </div>
+  );
+};
+
+const AutocompleteDropdown: React.FC<{
+  suggestions: string[];
+  activeIndex: number;
+  onSelect: (s: string) => void;
+  target: any;
+  x: number;
+  y: number;
+}> = ({ suggestions, activeIndex, onSelect, x, y }) => {
+  if (suggestions.length === 0) return null;
+
+  return (
+    <div 
+      className="fixed z-[100] bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded shadow-xl max-h-48 overflow-y-auto min-w-[150px]"
+      style={{
+        top: `${y}px`,
+        left: `${x}px`,
+      }}
+    >
+      {suggestions.map((s, i) => (
+        <div 
+          key={s}
+          onClick={() => onSelect(s)}
+          className={`px-3 py-1.5 text-sm cursor-pointer border-b border-gray-100 dark:border-gray-700 last:border-0 flex items-center gap-2 ${i === activeIndex ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-700'}`}
+        >
+          <span className="text-xs text-blue-500 font-bold">V</span>
+          <span className="truncate">{s}</span>
+        </div>
+      ))}
     </div>
   );
 };
@@ -1516,36 +1707,87 @@ const EnvironmentModal: React.FC<{
   );
 };
 
-const JsonView: React.FC<{ data: any, isStreaming?: boolean }> = ({ data, isStreaming }) => {
-  const formatJson = (obj: any) => {
-    try {
-      const json = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
-      if (!json) return '';
+const JsonTree: React.FC<{ data: any, isLast?: boolean }> = ({ data, isLast = true }) => {
+  const [isExpanded, setIsExpanded] = useState(true);
+  const isObject = data !== null && typeof data === 'object';
+  const isArray = Array.isArray(data);
 
-      return json.replace(
-        /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
-        (match) => {
-          let cls = 'text-blue-600 dark:text-blue-400'; // number
-          if (/^"/.test(match)) {
-            if (/:$/.test(match)) {
-              cls = 'text-purple-600 dark:text-purple-400 font-bold'; // key
-            } else {
-              cls = 'text-green-600 dark:text-green-400'; // string
-            }
-          } else if (/true|false/.test(match)) {
-            cls = 'text-orange-600 dark:text-orange-400'; // boolean
-          } else if (/null/.test(match)) {
-            cls = 'text-gray-500 dark:text-gray-500'; // null
-          }
-          return `<span class="${cls}">${match}</span>`;
-        }
-      );
-    } catch (err) {
-      console.error('formatJson error:', err);
-      return String(obj);
+  if (!isObject) {
+    let cls = 'text-blue-600 dark:text-blue-400'; // number
+    let val = String(data);
+
+    if (typeof data === 'string') {
+      cls = 'text-green-600 dark:text-green-400';
+      val = `"${data}"`;
+    } else if (typeof data === 'boolean') {
+      cls = 'text-orange-600 dark:text-orange-400';
+    } else if (data === null) {
+      cls = 'text-gray-500';
+      val = 'null';
     }
-  };
 
+    return (
+      <span className="inline-flex">
+        <span className={cls}>{val}</span>
+        {!isLast && <span className="text-gray-500">,</span>}
+      </span>
+    );
+  }
+
+  const keys = Object.keys(data);
+  const isEmpty = keys.length === 0;
+  const opening = isArray ? '[' : '{';
+  const closing = isArray ? ']' : '}';
+
+  if (isEmpty) {
+    return <span className="text-gray-500">{opening}{closing}{!isLast && ','}</span>;
+  }
+
+  return (
+    <div className="inline-block w-full">
+      <div 
+        className="flex items-center gap-1 cursor-pointer hover:bg-gray-100 dark:hover:bg-white/5 rounded px-1 -ml-1 select-none w-fit"
+        onClick={() => setIsExpanded(!isExpanded)}
+      >
+        <span className="text-gray-400">
+          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+        <span className="text-gray-500">{opening}</span>
+        {!isExpanded && (
+          <>
+            <span className="text-gray-400 italic text-[10px] mx-1">
+              {isArray ? `${data.length} items` : `${keys.length} keys`}
+            </span>
+            <span className="text-gray-500">{closing}{!isLast && ','}</span>
+          </>
+        )}
+      </div>
+      {isExpanded && (
+        <>
+          <div className="ml-4 border-l border-gray-100 dark:border-gray-800/50 pl-3">
+            {isArray ? (
+              data.map((val, i) => (
+                <div key={i}>
+                  <JsonTree data={val} isLast={i === data.length - 1} />
+                </div>
+              ))
+            ) : (
+              keys.map((key, i) => (
+                <div key={key} className="flex gap-1 flex-wrap">
+                  <span className="text-purple-600 dark:text-purple-400 font-bold whitespace-nowrap">"{key}":</span>
+                  <JsonTree data={data[key]} isLast={i === keys.length - 1} />
+                </div>
+              ))
+            )}
+          </div>
+          <div className="text-gray-500">{closing}{!isLast && ','}</div>
+        </>
+      )}
+    </div>
+  );
+};
+
+const JsonView: React.FC<{ data: any, isStreaming?: boolean }> = ({ data, isStreaming }) => {
   if (isStreaming && Array.isArray(data)) {
     return (
       <div className="space-y-4">
@@ -1562,16 +1804,18 @@ const JsonView: React.FC<{ data: any, isStreaming?: boolean }> = ({ data, isStre
                     key={j} 
                     className="text-sm leading-6 break-words whitespace-pre-wrap font-mono border-t border-blue-100/50 dark:border-blue-900/20 first:border-t-0 pt-1 first:pt-0"
                     style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
-                    dangerouslySetInnerHTML={{ __html: formatJson(item) }}
-                  />
+                  >
+                    <JsonTree data={item} />
+                  </div>
                 ))}
               </div>
             ) : (
               <div 
                 className="text-sm leading-6 break-words whitespace-pre-wrap font-mono"
                 style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
-                dangerouslySetInnerHTML={{ __html: formatJson(chunk.data) }}
-              />
+              >
+                <JsonTree data={chunk.data} />
+              </div>
             )}
           </div>
         ))}
@@ -1580,11 +1824,12 @@ const JsonView: React.FC<{ data: any, isStreaming?: boolean }> = ({ data, isStre
   }
 
   return (
-    <pre 
+    <div 
       className="text-sm leading-6 break-words whitespace-pre-wrap font-mono"
       style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
-      dangerouslySetInnerHTML={{ __html: formatJson(data) }}
-    />
+    >
+      <JsonTree data={data} />
+    </div>
   );
 };
 

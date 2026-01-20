@@ -256,35 +256,55 @@ async fn grpc_request(
         let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
         
         let mut chunks: Vec<GrpcChunk> = Vec::new();
+        let mut staging_buffer = String::new();
         let reader = BufReader::new(stdout);
         let id_for_event = id_for_closure.clone();
 
         // Process output line by line
         for line in reader.lines() {
             if let Ok(content) = line {
-                if content.trim().is_empty() { continue; }
+                if content.trim().is_empty() && staging_buffer.is_empty() { continue; }
                 
-                let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
-                let json_data: serde_json::Value = serde_json::from_str(&content)
-                    .unwrap_or_else(|_| serde_json::Value::String(content));
+                staging_buffer.push_str(&content);
                 
-                if let Some(last) = chunks.last_mut().filter(|l| l.timestamp == timestamp) {
-                    // Merge into an array if timestamp matches
-                    if let serde_json::Value::Array(ref mut arr) = last.data {
-                        arr.push(json_data);
+                // Attempt to parse the accumulated buffer
+                if let Ok(json_data) = serde_json::from_str::<serde_json::Value>(&staging_buffer) {
+                    let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+                    
+                    if let Some(last) = chunks.last_mut().filter(|l| l.timestamp == timestamp) {
+                        // Merge into an array if timestamp matches
+                        if let serde_json::Value::Array(ref mut arr) = last.data {
+                            arr.push(json_data);
+                        } else {
+                            let old_data = std::mem::replace(&mut last.data, serde_json::Value::Null);
+                            last.data = serde_json::Value::Array(vec![old_data, json_data]);
+                        }
                     } else {
-                        let old_data = std::mem::replace(&mut last.data, serde_json::Value::Null);
-                        last.data = serde_json::Value::Array(vec![old_data, json_data]);
+                        chunks.push(GrpcChunk {
+                            id: id_for_event.clone(),
+                            data: json_data,
+                            timestamp,
+                        });
                     }
+                    staging_buffer.clear();
                 } else {
-                    let chunk = GrpcChunk {
-                        id: id_for_event.clone(),
-                        data: json_data,
-                        timestamp,
-                    };
-                    chunks.push(chunk);
+                    // Not a complete structure yet, add a newline and wait for more parts
+                    staging_buffer.push('\n');
                 }
             }
+        }
+
+        // Handle any remaining content that wasn't a complete JSON
+        if !staging_buffer.trim().is_empty() {
+            let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+            let json_data = serde_json::from_str::<serde_json::Value>(&staging_buffer)
+                .unwrap_or_else(|_| serde_json::Value::String(staging_buffer));
+            
+            chunks.push(GrpcChunk {
+                id: id_for_event.clone(),
+                data: json_data,
+                timestamp,
+            });
         }
 
         let status = child.wait().map_err(|e| format!("Process wait error: {}", e))?;
