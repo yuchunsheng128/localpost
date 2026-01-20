@@ -3,19 +3,25 @@ import axios from 'axios';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
-import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal, ChevronRight, ChevronDown } from 'lucide-react';
+import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal, ChevronRight, ChevronDown, Clock } from 'lucide-react';
 
 interface ApiRequest {
   id: string;
   name: string;
   method: string;
   url: string;
-  headers: { key: string; value: string }[];
+  headers: { key: string; value: string; enabled?: boolean }[];
   body: string;
   service?: string;
   grpcMethod?: string;
   proto?: string;
   protoPath?: string;
+}
+
+interface GrpcChunk {
+  id: string;
+  data: any;
+  timestamp: string;
 }
 
 interface ApiGroup {
@@ -47,7 +53,7 @@ const App: React.FC = () => {
     name: 'New Request',
     method: 'GET',
     url: '',
-    headers: [{ key: 'Content-Type', value: 'application/json' }],
+    headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
     body: '',
   });
 
@@ -106,8 +112,10 @@ const App: React.FC = () => {
     // @ts-ignore
     if (window.__TAURI_INTERNALS__ && activeRequest.method === 'gRPC' && activeRequest.protoPath) {
       invoke('parse_proto', { 
-        proto: activeRequest.proto || '', 
-        proto_path: activeRequest.protoPath
+        req: {
+          proto: activeRequest.proto || '', 
+          protoPath: activeRequest.protoPath
+        }
       })
         .then(res => setParsedServices(res as any))
         .catch(err => console.error('Parse error:', err));
@@ -120,8 +128,8 @@ const App: React.FC = () => {
     localStorage.setItem('expanded-groups', JSON.stringify(Array.from(expandedGroups)));
   }, [expandedGroups]);
 
-  // Auto-save activeRequest to groups
   useEffect(() => {
+    // Auto-save activeRequest to groups
     const timer = setTimeout(() => {
       if (!activeRequest.id || !selectedGroupId) return;
       
@@ -220,29 +228,41 @@ const App: React.FC = () => {
     if (activeRequest.body && !validateJson(activeRequest.body)) return;
     
     const requestId = activeRequest.id;
-    setLoadingIds(prev => new Set(prev).add(requestId));
+    console.log(`[handleSend] Starting request ${requestId} to ${activeRequest.url}`);
+    const startTime = performance.now();
+    
+    // Use stable way to update Set state
+    setLoadingIds(prev => new Set([...Array.from(prev), requestId]));
     setResponses(prev => ({ ...prev, [requestId]: null }));
     
     try {
       let resolvedUrl = resolveVariables(activeRequest.url);
       const resolvedBody = resolveVariables(stripComments(activeRequest.body));
       
-      // Auto-add protocol for gRPC if missing
-      if (activeRequest.method === 'gRPC' && resolvedUrl && !resolvedUrl.startsWith('http')) {
+      // Auto-add protocol if missing (defaults to http://)
+      if (resolvedUrl && !resolvedUrl.startsWith('http://') && !resolvedUrl.startsWith('https://')) {
         resolvedUrl = 'http://' + resolvedUrl;
       }
 
+      // Special handling and hints for gRPC or localhost
+      if (resolvedUrl.includes('localhost')) {
+        if (activeRequest.method === 'gRPC') {
+          console.warn('gRPC: Using localhost on macOS might cause connection reset. Consider using 127.0.0.1');
+        }
+      }
+
       const headersObj = activeRequest.headers.reduce((acc, curr) => {
-        if (curr.key) {
+        if (curr.key && curr.enabled !== false) {
           acc[resolveVariables(curr.key)] = resolveVariables(curr.value);
         }
         return acc;
       }, {} as any);
 
-      let responseData;
+      let responseData: any;
       // @ts-ignore
       if (window.__TAURI_INTERNALS__) {
         if (activeRequest.method === 'gRPC') {
+          console.log(`[handleSend] Invoking grpc_request for ${requestId}`);
           try {
             const res = await invoke('grpc_request', {
               req: {
@@ -251,21 +271,26 @@ const App: React.FC = () => {
                 service: activeRequest.service || '',
                 method: activeRequest.grpcMethod || '',
                 proto: activeRequest.proto || '',
-                protoPath: activeRequest.protoPath || null,
+                protoPath: activeRequest.protoPath || '',
                 data: resolvedBody ? JSON.parse(resolvedBody) : {},
               }
             });
+            console.log(`[handleSend] gRPC request succeeded for ${requestId}`);
+            
             responseData = {
               status: 200,
               statusText: 'OK (gRPC)',
               headers: {},
-              data: res
+              data: res, // Now always an array of GrpcChunk from backend
+              isStreaming: true, // Treat as streaming to show chunks with timestamps
+              duration: performance.now() - startTime
             };
           } catch (invokeErr: any) {
-            // Re-throw to the outer catch but with better formatting
-            throw new Error(typeof invokeErr === 'string' ? invokeErr : (invokeErr.message || JSON.stringify(invokeErr)));
+            console.error(`[handleSend] gRPC Invoke Error for ${requestId}:`, invokeErr);
+            throw invokeErr;
           }
         } else {
+          console.log(`[handleSend] Invoking proxy_request for ${requestId}`);
           responseData = await invoke('proxy_request', {
             req: {
               id: requestId,
@@ -275,6 +300,7 @@ const App: React.FC = () => {
               data: resolvedBody ? JSON.parse(resolvedBody) : null,
             }
           });
+          responseData.duration = performance.now() - startTime;
         }
       } else {
         const res = await axios.post('http://localhost:3001/api/proxy', {
@@ -284,18 +310,41 @@ const App: React.FC = () => {
           data: resolvedBody ? JSON.parse(resolvedBody) : undefined,
         });
         responseData = res.data;
+        responseData.duration = performance.now() - startTime;
       }
+      
+      console.log(`[handleSend] Setting response for ${requestId}`);
       setResponses(prev => ({ ...prev, [requestId]: responseData }));
     } catch (err: any) {
+      console.error(`[handleSend] Request failed for ${requestId}:`, err);
+      const endTime = performance.now();
+      
+      let errorMsg = 'Unknown error occurred';
+      if (typeof err === 'string') {
+        errorMsg = err;
+      } else if (err && err.message) {
+        errorMsg = err.message;
+      } else {
+        try {
+          errorMsg = JSON.stringify(err);
+          if (errorMsg === '{}' && err) errorMsg = String(err);
+        } catch {
+          errorMsg = String(err);
+        }
+      }
+
       setResponses(prev => ({ 
         ...prev, 
         [requestId]: { 
-          status: err.response?.status || 500,
-          statusText: err.response?.statusText || 'Error',
-          data: err.response?.data?.error || err.message || 'Unknown Error'
+          status: 500,
+          statusText: 'Request Error',
+          data: errorMsg,
+          duration: endTime - startTime
         }
       }));
     } finally {
+      console.log(`[handleSend] Cleaning up loading state for ${requestId}`);
+      // Force remove from loading state
       setLoadingIds(prev => {
         const next = new Set(prev);
         next.delete(requestId);
@@ -334,7 +383,7 @@ const App: React.FC = () => {
       name: 'New Request',
       method: 'GET',
       url: '',
-      headers: [{ key: 'Content-Type', value: 'application/json' }],
+      headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
       body: '',
     };
 
@@ -523,6 +572,33 @@ const App: React.FC = () => {
     alert('cURL command copied to clipboard!');
   };
 
+  const copyAsGrpcurl = () => {
+    const resolvedUrl = resolveVariables(activeRequest.url);
+    const resolvedBody = resolveVariables(stripComments(activeRequest.body));
+    const addr = resolvedUrl.replace(/^https?:\/\//, '');
+    const isPlaintext = !resolvedUrl.startsWith('https://');
+    
+    let cmd = `grpcurl `;
+    if (isPlaintext) cmd += `-plaintext `;
+    
+    if (activeRequest.protoPath) {
+      const pathParts = activeRequest.protoPath.split('/');
+      const fileName = pathParts.pop();
+      const parentDir = pathParts.join('/') || '.';
+      cmd += `-import-path "${parentDir}" -proto "${fileName}" `;
+    }
+    
+    if (resolvedBody) {
+      const escapedBody = resolvedBody.replace(/'/g, "'\\''");
+      cmd += `-d '${escapedBody}' `;
+    }
+    
+    cmd += `"${addr}" "${activeRequest.service}/${activeRequest.grpcMethod}"`;
+    
+    navigator.clipboard.writeText(cmd);
+    alert('grpcurl command copied to clipboard!');
+  };
+
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -534,41 +610,51 @@ const App: React.FC = () => {
         
         // Basic Postman v2.1 collection parsing
         if (content.info && content.item) {
-          const newRequests: ApiRequest[] = [];
-          
-          const flattenItems = (items: any[]) => {
+          const parseItems = (items: any[]): { requests: ApiRequest[], groups: ApiGroup[] } => {
+            const requests: ApiRequest[] = [];
+            const groups: ApiGroup[] = [];
+
             items.forEach(item => {
               if (item.request) {
                 const req = item.request;
-                newRequests.push({
+                requests.push({
                   id: Math.random().toString(36).substr(2, 9),
                   name: item.name || 'Imported Request',
                   method: req.method || 'GET',
                   url: typeof req.url === 'string' ? req.url : req.url?.raw || '',
                   headers: (req.header || []).map((h: any) => ({
                     key: h.key || '',
-                    value: h.value || ''
+                    value: h.value || '',
+                    enabled: true
                   })),
                   body: req.body?.raw || ''
                 });
-              }
-              if (item.item) {
-                flattenItems(item.item);
+              } else if (item.item) {
+                const result = parseItems(item.item);
+                groups.push({
+                  id: Math.random().toString(36).substr(2, 9),
+                  name: item.name || 'Folder',
+                  requests: result.requests,
+                  groups: result.groups
+                });
               }
             });
+
+            return { requests, groups };
           };
 
-          flattenItems(content.item);
+          const { requests: topRequests, groups: topGroups } = parseItems(content.item);
 
           const newGroup: ApiGroup = {
             id: Date.now().toString(),
             name: content.info.name || 'Imported Collection',
-            requests: newRequests
+            requests: topRequests,
+            groups: topGroups
           };
 
           setGroups([...groups, newGroup]);
           setSelectedGroupId(newGroup.id);
-          alert(`Successfully imported ${newRequests.length} requests from "${newGroup.name}"`);
+          alert(`Successfully imported collection "${newGroup.name}" with nested folders`);
         } else {
           alert('Invalid Postman collection format. Please ensure it is a v2.1 JSON export.');
         }
@@ -623,9 +709,16 @@ const App: React.FC = () => {
       try {
         const path = await invoke('open_logs');
         console.log('open_logs invoked successfully, path:', path);
-      } catch (err) {
+      } catch (err: any) {
         console.error('Failed to open logs:', err);
-        alert(`Failed to open log directory: ${err}`);
+        const errorMsg = typeof err === 'string' ? err : JSON.stringify(err);
+        if (window.confirm(`Failed to open log directory automatically.\n\nError: ${errorMsg}\n\nWould you like to copy the log path to clipboard instead?`)) {
+          // Extract path from error message if possible
+          const pathMatch = errorMsg.match(/Path: (.*)$/);
+          const pathToCopy = pathMatch ? pathMatch[1] : 'Check app logs';
+          navigator.clipboard.writeText(pathToCopy);
+          alert('Path copied to clipboard!');
+        }
       }
     } else {
       console.log('Not in Tauri environment');
@@ -636,6 +729,55 @@ const App: React.FC = () => {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const target = e.target as HTMLTextAreaElement;
     const { selectionStart, selectionEnd, value } = target;
+
+    if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+      e.preventDefault();
+      const lines = value.split('\n');
+      const selectedLines: number[] = [];
+      let currentPos = 0;
+
+      for (let i = 0; i < lines.length; i++) {
+        const lineStart = currentPos;
+        const lineEnd = currentPos + lines[i].length;
+        if (
+          (selectionStart >= lineStart && selectionStart <= lineEnd) ||
+          (selectionEnd >= lineStart && selectionEnd <= lineEnd) ||
+          (lineStart >= selectionStart && lineEnd <= selectionEnd)
+        ) {
+          selectedLines.push(i);
+        }
+        currentPos = lineEnd + 1; // +1 for \n
+      }
+
+      const allCommented = selectedLines.every(idx => lines[idx].trim().startsWith('//'));
+      let startOffset = 0;
+      let endOffset = 0;
+
+      const newLines = [...lines];
+      selectedLines.forEach((idx, i) => {
+        const line = lines[idx];
+        if (allCommented) {
+          // Uncomment
+          newLines[idx] = line.replace(/(\s*)\/\/ ?/, '$1');
+        } else {
+          // Comment
+          newLines[idx] = line.replace(/^(\s*)/, '$1// ');
+        }
+        
+        const diff = newLines[idx].length - line.length;
+        if (i === 0) startOffset = diff;
+        endOffset += diff;
+      });
+
+      const newValue = newLines.join('\n');
+      setActiveRequest({ ...activeRequest, body: newValue });
+
+      setTimeout(() => {
+        target.selectionStart = Math.max(0, selectionStart + (selectionStart === selectionEnd ? startOffset : startOffset));
+        target.selectionEnd = Math.max(0, selectionEnd + endOffset);
+      }, 0);
+      return;
+    }
 
     if (e.key === 'Tab') {
       e.preventDefault();
@@ -724,7 +866,7 @@ const App: React.FC = () => {
                 name: 'New Request',
                 method: 'GET',
                 url: '',
-                headers: [{ key: 'Content-Type', value: 'application/json' }],
+                headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
                 body: '',
                 service: '',
                 grpcMethod: '',
@@ -902,13 +1044,23 @@ const App: React.FC = () => {
               <Send size={16} />
             </button>
           )}
-          <button 
-            onClick={copyAsCurl}
-            className="border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 p-2 rounded text-sm flex items-center gap-1"
-            title="Copy as cURL"
-          >
-            <Terminal size={16} />
-          </button>
+          {activeRequest.method === 'gRPC' ? (
+            <button 
+              onClick={copyAsGrpcurl}
+              className="border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 p-2 rounded text-sm flex items-center gap-1"
+              title="Copy as grpcurl"
+            >
+              <Terminal size={16} className="text-blue-500" />
+            </button>
+          ) : (
+            <button 
+              onClick={copyAsCurl}
+              className="border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 p-2 rounded text-sm flex items-center gap-1"
+              title="Copy as cURL"
+            >
+              <Terminal size={16} />
+            </button>
+          )}
           <button 
             onClick={saveRequest}
             className="border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 px-4 py-2 rounded text-sm"
@@ -1037,7 +1189,17 @@ const App: React.FC = () => {
               <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">Headers</label>
               <div className="space-y-2 mb-2">
                 {activeRequest.headers.map((h, i) => (
-                  <div key={i} className="flex gap-2">
+                  <div key={i} className="flex gap-2 items-center">
+                    <input 
+                      type="checkbox"
+                      checked={h.enabled !== false}
+                      onChange={(e) => {
+                        const newHeaders = [...activeRequest.headers];
+                        newHeaders[i].enabled = e.target.checked;
+                        setActiveRequest({...activeRequest, headers: newHeaders});
+                      }}
+                      className="w-4 h-4 text-blue-600 bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 rounded focus:ring-blue-500"
+                    />
                     <input 
                       placeholder="Key"
                       value={h.key}
@@ -1046,7 +1208,7 @@ const App: React.FC = () => {
                         newHeaders[i].key = e.target.value;
                         setActiveRequest({...activeRequest, headers: newHeaders});
                       }}
-                      className="flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm"
+                      className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
                     />
                     <input 
                       placeholder="Value"
@@ -1056,7 +1218,7 @@ const App: React.FC = () => {
                         newHeaders[i].value = e.target.value;
                         setActiveRequest({...activeRequest, headers: newHeaders});
                       }}
-                      className="flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm"
+                      className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
                     />
                     <button onClick={() => {
                       const newHeaders = activeRequest.headers.filter((_, idx) => idx !== i);
@@ -1068,7 +1230,7 @@ const App: React.FC = () => {
                 ))}
               </div>
               <button 
-                onClick={() => setActiveRequest({...activeRequest, headers: [...activeRequest.headers, {key: '', value: ''}]})}
+                onClick={() => setActiveRequest({...activeRequest, headers: [...activeRequest.headers, {key: '', value: '', enabled: true}]})}
                 className="text-xs text-blue-600 dark:text-blue-400 hover:text-blue-500 dark:hover:text-blue-300 flex items-center gap-1"
               >
                 <Plus size={12} /> Add Header
@@ -1091,8 +1253,9 @@ const App: React.FC = () => {
               <div className={`relative flex-1 w-full bg-gray-50 dark:bg-gray-800 border ${jsonError ? 'border-red-500' : 'border-gray-200 dark:border-gray-700'} rounded overflow-hidden`}>
                 <pre 
                   ref={preRef}
-                  className="absolute inset-0 p-3 font-mono text-sm pointer-events-none whitespace-pre overflow-hidden"
-                  dangerouslySetInnerHTML={{ __html: highlightJson(activeRequest.body) + '\n' }}
+                  className="absolute inset-0 p-3 m-0 font-mono text-sm leading-6 pointer-events-none whitespace-pre-wrap break-all overflow-hidden"
+                  style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
+                  dangerouslySetInnerHTML={{ __html: highlightJson(activeRequest.body) + (activeRequest.body.endsWith('\n') ? ' ' : '') }}
                 />
                 <textarea 
                   value={activeRequest.body}
@@ -1102,7 +1265,8 @@ const App: React.FC = () => {
                   }}
                   onKeyDown={handleKeyDown}
                   onScroll={handleScroll}
-                  className="absolute inset-0 w-full h-full p-3 font-mono text-sm bg-transparent border-none outline-none resize-none caret-gray-900 dark:caret-white text-transparent selection:bg-blue-200/50 dark:selection:bg-blue-900/50 whitespace-pre overflow-auto"
+                  className="absolute inset-0 w-full h-full p-3 m-0 font-mono text-sm leading-6 bg-transparent border-none outline-none resize-none caret-gray-900 dark:caret-white text-transparent selection:bg-blue-200/50 dark:selection:bg-blue-900/50 whitespace-pre-wrap break-all overflow-y-auto"
+                  style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
                   placeholder='{ "key": "value" }'
                   spellCheck={false}
                 />
@@ -1113,7 +1277,7 @@ const App: React.FC = () => {
                     const formatted = JSON.stringify(JSON.parse(stripComments(activeRequest.body)), null, 2);
                     setActiveRequest({...activeRequest, body: formatted});
                     setJsonError(null);
-                  } catch (e) {}
+                  } catch {}
                 }}
                 className="mt-2 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white self-end bg-gray-100 dark:bg-gray-800 px-2 py-1 rounded"
               >
@@ -1127,12 +1291,28 @@ const App: React.FC = () => {
             {responses[activeRequest.id] ? (
               <div className="flex-1 flex flex-col overflow-hidden">
                 <div className="flex justify-between items-center mb-2">
-                  <span className={`text-sm font-bold ${responses[activeRequest.id].status < 400 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                    Status: {responses[activeRequest.id].status} {responses[activeRequest.id].statusText}
-                  </span>
+                  <div className="flex flex-col">
+                    <div className="flex items-center gap-3">
+                      <span className={`text-sm font-bold ${responses[activeRequest.id].status < 400 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
+                        Status: {responses[activeRequest.id].status} {responses[activeRequest.id].statusText}
+                      </span>
+                      {responses[activeRequest.id].duration !== undefined && (
+                        <span className="text-xs text-gray-500 dark:text-gray-400">
+                          Time: {Math.round(responses[activeRequest.id].duration)} ms
+                        </span>
+                      )}
+                    </div>
+                    {responses[activeRequest.id].status >= 400 && activeRequest.url.includes('localhost') && (
+                      <span className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">
+                        Tip: If connection was reset, try using 127.0.0.1 instead of localhost
+                      </span>
+                    )}
+                  </div>
                   <button 
                     onClick={() => {
-                      navigator.clipboard.writeText(JSON.stringify(responses[activeRequest.id].data, null, 2));
+                      const data = responses[activeRequest.id].data;
+                      const text = typeof data === 'object' ? JSON.stringify(data, null, 2) : String(data);
+                      navigator.clipboard.writeText(text);
                       alert('Response copied to clipboard!');
                     }}
                     className="text-xs text-gray-500 hover:text-blue-500 flex items-center gap-1 bg-gray-50 dark:bg-gray-800 px-2 py-1 rounded border border-gray-200 dark:border-gray-700"
@@ -1140,8 +1320,14 @@ const App: React.FC = () => {
                     <Copy size={12} /> Copy
                   </button>
                 </div>
-                <div className="flex-1 overflow-auto bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-3 font-mono text-sm">
-                  <JsonView data={responses[activeRequest.id].data} />
+                <div className="flex-1 overflow-y-auto bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-3 font-mono text-sm">
+                  {typeof responses[activeRequest.id].data === 'object' && responses[activeRequest.id].data !== null ? (
+                    <JsonView data={responses[activeRequest.id].data} isStreaming={responses[activeRequest.id].isStreaming} />
+                  ) : (
+                    <div className="whitespace-pre-wrap break-words text-red-500 dark:text-red-400">
+                      {String(responses[activeRequest.id].data)}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1330,34 +1516,73 @@ const EnvironmentModal: React.FC<{
   );
 };
 
-const JsonView: React.FC<{ data: any }> = ({ data }) => {
+const JsonView: React.FC<{ data: any, isStreaming?: boolean }> = ({ data, isStreaming }) => {
   const formatJson = (obj: any) => {
-    const json = JSON.stringify(obj, null, 2);
-    if (!json) return '';
+    try {
+      const json = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+      if (!json) return '';
 
-    return json.replace(
-      /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
-      (match) => {
-        let cls = 'text-blue-600 dark:text-blue-400'; // number
-        if (/^"/.test(match)) {
-          if (/:$/.test(match)) {
-            cls = 'text-purple-600 dark:text-purple-400 font-bold'; // key
-          } else {
-            cls = 'text-green-600 dark:text-green-400'; // string
+      return json.replace(
+        /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+        (match) => {
+          let cls = 'text-blue-600 dark:text-blue-400'; // number
+          if (/^"/.test(match)) {
+            if (/:$/.test(match)) {
+              cls = 'text-purple-600 dark:text-purple-400 font-bold'; // key
+            } else {
+              cls = 'text-green-600 dark:text-green-400'; // string
+            }
+          } else if (/true|false/.test(match)) {
+            cls = 'text-orange-600 dark:text-orange-400'; // boolean
+          } else if (/null/.test(match)) {
+            cls = 'text-gray-500 dark:text-gray-500'; // null
           }
-        } else if (/true|false/.test(match)) {
-          cls = 'text-orange-600 dark:text-orange-400'; // boolean
-        } else if (/null/.test(match)) {
-          cls = 'text-gray-500 dark:text-gray-500'; // null
+          return `<span class="${cls}">${match}</span>`;
         }
-        return `<span class="${cls}">${match}</span>`;
-      }
-    );
+      );
+    } catch (err) {
+      console.error('formatJson error:', err);
+      return String(obj);
+    }
   };
+
+  if (isStreaming && Array.isArray(data)) {
+    return (
+      <div className="space-y-4">
+        {data.map((chunk: GrpcChunk, i) => (
+          <div key={i} className="border-l-2 border-blue-500 pl-3 py-1 bg-blue-50/10 rounded-r">
+            <div className="flex items-center gap-2 mb-1 text-[10px] text-blue-500 font-mono">
+              <Clock size={10} />
+              <span>{chunk.timestamp}</span>
+            </div>
+            {Array.isArray(chunk.data) ? (
+              <div className="space-y-2">
+                {chunk.data.map((item, j) => (
+                  <div 
+                    key={j} 
+                    className="text-sm leading-6 break-words whitespace-pre-wrap font-mono border-t border-blue-100/50 dark:border-blue-900/20 first:border-t-0 pt-1 first:pt-0"
+                    style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
+                    dangerouslySetInnerHTML={{ __html: formatJson(item) }}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div 
+                className="text-sm leading-6 break-words whitespace-pre-wrap font-mono"
+                style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
+                dangerouslySetInnerHTML={{ __html: formatJson(chunk.data) }}
+              />
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
 
   return (
     <pre 
-      className="text-sm leading-relaxed break-words whitespace-pre-wrap"
+      className="text-sm leading-6 break-words whitespace-pre-wrap font-mono"
+      style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
       dangerouslySetInnerHTML={{ __html: formatJson(data) }}
     />
   );

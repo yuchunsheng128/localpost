@@ -1,14 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::Manager;
-use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor};
-use prost_reflect::prost::Message;
-use tonic::codec::{Codec, Decoder, Encoder};
-use tonic::Request;
-use http::uri::PathAndQuery;
+use prost_reflect::DescriptorPool;
 use std::path::Path;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
+use std::io::{BufRead, BufReader, Read};
+use std::process::Stdio;
+use chrono::Local;
 
 struct AppState {
     cancellation_tokens: Mutex<HashMap<String, oneshot::Sender<()>>>,
@@ -128,54 +127,57 @@ struct GrpcRequest {
 fn get_smart_include_paths(proto_path: &Path) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     
-    // 1. Get absolute path
+    // Get the absolute directory of the chosen file
     let abs_path = if proto_path.is_absolute() {
         proto_path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_default().join(proto_path)
     };
 
-    // 2. Try to get canonical path (resolves symlinks like /Users -> /var/users)
-    let canonical_path = std::fs::canonicalize(&abs_path).ok();
-    
-    let add_parents = |start_path: &Path, paths: &mut Vec<std::path::PathBuf>| {
-        if let Some(parent) = start_path.parent() {
-            let mut current = parent.to_path_buf();
-            for _ in 0..5 {
-                paths.push(current.clone());
-                if let Some(next) = current.parent() {
-                    current = next.to_path_buf();
-                } else {
-                    break;
-                }
+    if let Some(parent) = abs_path.parent() {
+        // Add the immediate parent directory
+        paths.push(parent.to_path_buf());
+        
+        // Also add canonicalized parent to handle symlinks (common on macOS)
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            if !paths.contains(&canonical) {
+                paths.push(canonical);
             }
         }
-    };
-
-    // Add parents of both raw and canonical paths
-    add_parents(&abs_path, &mut paths);
-    if let Some(cp) = &canonical_path {
-        add_parents(cp, &mut paths);
     }
 
-    // 3. Add current working directory as fallback
+    // Add current working directory as fallback
     if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd);
+        if !paths.contains(&cwd) {
+            paths.push(cwd);
+        }
     }
 
-    // Deduplicate while preserving order
-    let mut seen = std::collections::HashSet::new();
-    paths.retain(|p| !p.as_os_str().is_empty() && seen.insert(p.clone()));
-    
     paths
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParseProtoRequest {
+    proto: String,
+    proto_path: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct GrpcChunk {
+    id: String,
+    data: serde_json::Value,
+    timestamp: String,
 }
 
 #[tauri::command]
 async fn grpc_request(
+    _app: tauri::AppHandle,
     req: GrpcRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    println!("gRPC request: {} -> {} id={}", req.url, req.method, req.id);
+    println!("gRPC request via grpcurl (streaming supported): {} -> {} id={}", req.url, req.method, req.id);
     let (tx, rx) = oneshot::channel();
     {
         let mut tokens = state.cancellation_tokens.lock().unwrap();
@@ -183,110 +185,137 @@ async fn grpc_request(
     }
 
     let id = req.id.clone();
-    let id_for_future = id.clone();
+    let id_for_closure = id.clone();
     let grpc_future = async move {
-        log::info!("Starting gRPC setup for {}", id_for_future);
-        let mut pool = DescriptorPool::new();
-        
-        let (proto_file_rel, include_paths, temp_full_path) = if let Some(path_str) = &req.proto_path {
+        // 1. Prepare address (grpcurl expects host:port)
+        let addr = req.url.trim_start_matches("http://").trim_start_matches("https://");
+        let is_plaintext = !req.url.starts_with("https://");
+
+        // 2. Prepare proto file and include paths
+        let (proto_file_path, include_paths, temp_full_path) = if let Some(path_str) = &req.proto_path {
+            if path_str.is_empty() {
+                return Err("Proto path is empty".to_string());
+            }
             let path = Path::new(path_str);
             if !path.exists() {
                 return Err(format!("Proto file not found at: {}", path_str));
             }
-            
-            // List files for debugging
-            if let Some(parent) = path.parent() {
-                if let Ok(entries) = std::fs::read_dir(parent) {
-                    let files: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-                    log::info!("Files in parent dir {:?}: {:?}", parent, files);
-                }
-            }
-
+            let include_paths = get_smart_include_paths(path);
             let file_name = path.file_name().ok_or("Invalid proto file name")?;
-            (std::path::PathBuf::from(file_name), get_smart_include_paths(path), None)
+            (std::path::PathBuf::from(file_name), include_paths, None)
         } else {
             let temp_dir = std::env::temp_dir();
             let file_name = format!("temp_{}.proto", uuid::Uuid::new_v4());
             let full_path = temp_dir.join(&file_name);
             std::fs::write(&full_path, &req.proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
-            (std::path::PathBuf::from(file_name), vec![temp_dir], Some(full_path))
+            (full_path.clone(), vec![temp_dir], Some(full_path))
         };
 
-        log::info!("Compiling proto {:?} for {} with smart includes {:?}", proto_file_rel, id_for_future, include_paths);
-        let file_descriptor_set = protox::compile([&proto_file_rel], &include_paths)
-            .map_err(|e| {
-                log::error!("Protox compilation failed: {}. Searched in: {:?}", e, include_paths);
-                format!("Failed to compile proto: {}. Search paths: {:?}", e, include_paths)
-            })?;
+        // 3. Find grpcurl executable
+        let grpcurl_path = if Path::new("/opt/homebrew/bin/grpcurl").exists() {
+            "/opt/homebrew/bin/grpcurl"
+        } else if Path::new("/usr/local/bin/grpcurl").exists() {
+            "/usr/local/bin/grpcurl"
+        } else {
+            "grpcurl" // Fallback to PATH
+        };
+
+        // 4. Assemble grpcurl command
+        let mut cmd = std::process::Command::new(grpcurl_path);
         
-        if let Some(full_path) = temp_full_path {
-            let _ = std::fs::remove_file(full_path);
-        }
-        
-        pool.add_file_descriptor_set(file_descriptor_set)
-            .map_err(|e| format!("Failed to add descriptor set: {}", e))?;
-
-        let full_method_name = format!("{}.{}", req.service, req.method);
-        let method = pool.services()
-            .find_map(|s| s.methods().find(|m| m.full_name() == full_method_name))
-            .ok_or_else(|| format!("Method not found: {}", full_method_name))?;
-
-        let input_message = DynamicMessage::deserialize(method.input(), &req.data)
-            .map_err(|e| format!("Failed to deserialize JSON to message: {}", e))?;
-
-        log::info!("Connecting to gRPC endpoint: {}", req.url);
-        let mut endpoint = tonic::transport::Endpoint::from_shared(req.url.clone())
-            .map_err(|e| format!("Invalid URL: {}", e))?;
-
-        if req.url.starts_with("https") {
-            endpoint = endpoint.tls_config(tonic::transport::ClientTlsConfig::new())
-                .map_err(|e| format!("TLS configuration failed: {}", e))?;
+        if is_plaintext {
+            cmd.arg("-plaintext");
         }
 
-        endpoint = endpoint
-            .user_agent("LocalPostman/1.0")
-            .expect("Failed to set user agent")
-            .tcp_nodelay(true)
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(5));
+        for path in include_paths {
+            cmd.arg("-import-path").arg(path);
+        }
 
-        let conn = endpoint.connect().await.map_err(|e| format!("Connection failed to {}: {}", req.url, e))?;
-        log::info!("Connected to gRPC endpoint for {}", id_for_future);
+        cmd.arg("-proto").arg(proto_file_path);
+        let data_str = serde_json::to_string(&req.data).unwrap_or_default();
+        cmd.arg("-d").arg(data_str);
 
-        let mut grpc = tonic::client::Grpc::new(conn);
-        let path = format!("/{}/{}", req.service, req.method)
-            .parse::<PathAndQuery>()
-            .map_err(|e| format!("Invalid gRPC path: {}", e))?;
+        let full_method = format!("{}/{}", req.service, req.method);
+        cmd.arg(addr).arg(full_method);
 
-        let codec = DynamicCodec { method: method.clone() };
-        log::info!("Sending gRPC unary request for {}", id_for_future);
-        let response = grpc.unary(Request::new(input_message), path, codec)
-            .await
-            .map_err(|e| format!("gRPC request failed: {}", e))?;
+        // Pipe stdout to read line by line for streaming
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
 
-        log::info!("Received gRPC response for {}", id_for_future);
-        let output_message = response.into_inner();
-        let output_json = serde_json::to_value(output_message)
-            .map_err(|e| format!("Failed to serialize response to JSON: {}", e))?;
+        log::info!("Executing grpcurl command for ID: {}", id_for_closure);
+        
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "grpcurl command not found. Please install grpcurl first (e.g., brew install grpcurl)".to_string()
+            } else {
+                format!("Failed to execute grpcurl: {}", e)
+            }
+        })?;
 
-        Ok(output_json)
+        let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
+        let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+        
+        let mut chunks: Vec<GrpcChunk> = Vec::new();
+        let reader = BufReader::new(stdout);
+        let id_for_event = id_for_closure.clone();
+
+        // Process output line by line
+        for line in reader.lines() {
+            if let Ok(content) = line {
+                if content.trim().is_empty() { continue; }
+                
+                let timestamp = Local::now().format("%H:%M:%S%.3f").to_string();
+                let json_data: serde_json::Value = serde_json::from_str(&content)
+                    .unwrap_or_else(|_| serde_json::Value::String(content));
+                
+                if let Some(last) = chunks.last_mut().filter(|l| l.timestamp == timestamp) {
+                    // Merge into an array if timestamp matches
+                    if let serde_json::Value::Array(ref mut arr) = last.data {
+                        arr.push(json_data);
+                    } else {
+                        let old_data = std::mem::replace(&mut last.data, serde_json::Value::Null);
+                        last.data = serde_json::Value::Array(vec![old_data, json_data]);
+                    }
+                } else {
+                    let chunk = GrpcChunk {
+                        id: id_for_event.clone(),
+                        data: json_data,
+                        timestamp,
+                    };
+                    chunks.push(chunk);
+                }
+            }
+        }
+
+        let status = child.wait().map_err(|e| format!("Process wait error: {}", e))?;
+
+        if let Some(temp_path) = temp_full_path {
+            let _ = std::fs::remove_file(temp_path);
+        }
+
+        if !status.success() {
+            let mut err_msg = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut err_msg);
+            log::error!("grpcurl failed: {}", err_msg);
+            return Err(format!("grpcurl error: {}", err_msg));
+        }
+
+        // Return all chunks with timestamps
+        Ok(serde_json::to_value(chunks).unwrap_or(serde_json::Value::Null))
     };
 
     tokio::select! {
         res = grpc_future => {
-            log::info!("gRPC request completed for {}", id);
             state.cancellation_tokens.lock().unwrap().remove(&id);
             res
         }
         _ = rx => {
-            log::info!("gRPC request cancelled for {}", id);
             state.cancellation_tokens.lock().unwrap().remove(&id);
             Err("Request cancelled".to_string())
         }
         _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-            log::info!("gRPC request timed out for {}", id);
             state.cancellation_tokens.lock().unwrap().remove(&id);
-            Err("Request timed out".to_string())
+            Err("Request timed out (60s)".to_string())
         }
     }
 }
@@ -306,13 +335,13 @@ fn cancel_request(id: String, state: tauri::State<'_, AppState>) {
 #[tauri::command]
 fn open_logs(app: tauri::AppHandle) -> Result<String, String> {
     log::info!("Command 'open_logs' called");
-    let log_dir = app.path().app_log_dir().map_err(|e: tauri::Error| e.to_string())?;
+    let log_dir = app.path().app_log_dir().map_err(|e: tauri::Error| format!("Failed to get log dir: {}", e))?;
     log::info!("Log directory path: {:?}", log_dir);
     
     // Create the directory if it doesn't exist
     if !log_dir.exists() {
         log::info!("Creating log directory...");
-        std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log dir: {}", e))?;
     }
 
     let log_dir_str = log_dir.to_string_lossy().to_string();
@@ -320,13 +349,15 @@ fn open_logs(app: tauri::AppHandle) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         log::info!("Opening directory on macOS: {}", log_dir_str);
-        let status = std::process::Command::new("/usr/bin/open")
+        let output = std::process::Command::new("open")
             .arg(&log_dir)
-            .status()
-            .map_err(|e| format!("Failed to run 'open': {}", e))?;
+            .output()
+            .map_err(|e| format!("Failed to execute 'open': {}", e))?;
         
-        if !status.success() {
-            return Err(format!("'open' command exited with status: {}", status));
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            log::error!("'open' command failed: {}", stderr);
+            return Err(format!("Failed to open directory (exit {}): {}. Path: {}", output.status, stderr, log_dir_str));
         }
     }
     #[cfg(target_os = "windows")]
@@ -356,39 +387,36 @@ struct ProtoService {
 }
 
 #[tauri::command]
-async fn parse_proto(
-    proto: String, 
-    proto_path: Option<String>
-) -> Result<Vec<ProtoService>, String> {
+async fn parse_proto(req: ParseProtoRequest) -> Result<Vec<ProtoService>, String> {
     let mut pool = DescriptorPool::new();
     
-    let (proto_file_rel, include_paths, temp_full_path) = if let Some(path_str) = &proto_path {
+    let (proto_file_rel, include_paths, temp_full_path) = if let Some(path_str) = &req.proto_path {
+        if path_str.is_empty() {
+            return Err("Proto path is empty".to_string());
+        }
         let path = Path::new(path_str);
         if !path.exists() {
             return Err(format!("Proto file not found at: {}", path_str));
         }
         
-        // List files for debugging
-        if let Some(parent) = path.parent() {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                let files: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-                log::info!("Files in parent dir {:?}: {:?}", parent, files);
-            }
-        }
-
         let file_name = path.file_name().ok_or("Invalid proto file name")?;
         (std::path::PathBuf::from(file_name), get_smart_include_paths(path), None)
     } else {
         let temp_dir = std::env::temp_dir();
         let file_name = format!("temp_{}.proto", uuid::Uuid::new_v4());
         let full_path = temp_dir.join(&file_name);
-        std::fs::write(&full_path, &proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
+        std::fs::write(&full_path, &req.proto).map_err(|e| format!("Failed to write temp proto: {}", e))?;
         (std::path::PathBuf::from(file_name), vec![temp_dir], Some(full_path))
     };
     
     log::info!("Parsing proto {:?} with smart includes {:?}", proto_file_rel, include_paths);
-    let file_descriptor_set = protox::compile([&proto_file_rel], &include_paths)
-        .map_err(|e| {
+    let proto_file_rel_clone = proto_file_rel.clone();
+    let include_paths_clone = include_paths.clone();
+    
+    let file_descriptor_set = tokio::task::spawn_blocking(move || {
+        protox::compile([&proto_file_rel_clone], &include_paths_clone)
+    }).await.map_err(|e| format!("Join error: {}", e))?
+      .map_err(|e| {
             log::error!("Protox compilation failed during parsing: {}. Searched in: {:?}", e, include_paths);
             format!("Failed to compile proto: {}. Search paths: {:?}", e, include_paths)
         })?;
@@ -408,53 +436,6 @@ async fn parse_proto(
         .collect();
 
     Ok(services)
-}
-
-struct DynamicCodec {
-    method: MethodDescriptor,
-}
-
-impl Codec for DynamicCodec {
-    type Encode = DynamicMessage;
-    type Decode = DynamicMessage;
-    type Encoder = DynamicEncoder;
-    type Decoder = DynamicDecoder;
-
-    fn encoder(&mut self) -> Self::Encoder {
-        DynamicEncoder
-    }
-
-    fn decoder(&mut self) -> Self::Decoder {
-        DynamicDecoder {
-            message_descriptor: self.method.output(),
-        }
-    }
-}
-
-struct DynamicEncoder;
-
-impl Encoder for DynamicEncoder {
-    type Item = DynamicMessage;
-    type Error = tonic::Status;
-
-    fn encode(&mut self, item: Self::Item, dst: &mut tonic::codec::EncodeBuf<'_>) -> Result<(), Self::Error> {
-        item.encode(dst).map_err(|e: prost_reflect::prost::EncodeError| tonic::Status::internal(e.to_string()))
-    }
-}
-
-struct DynamicDecoder {
-    message_descriptor: prost_reflect::MessageDescriptor,
-}
-
-impl Decoder for DynamicDecoder {
-    type Item = DynamicMessage;
-    type Error = tonic::Status;
-
-    fn decode(&mut self, src: &mut tonic::codec::DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
-        let message = DynamicMessage::decode(self.message_descriptor.clone(), src)
-            .map_err(|e| tonic::Status::internal(e.to_string()))?;
-        Ok(Some(message))
-    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
