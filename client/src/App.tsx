@@ -109,6 +109,40 @@ const App: React.FC = () => {
     index: number;
   }>({ visible: false, x: 0, y: 0, filter: '', target: 'url', index: 0 });
 
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const saved = localStorage.getItem('sidebar-width');
+    return saved ? parseInt(saved, 10) : 260;
+  });
+  const [isResizing, setIsResizing] = useState(false);
+  const [isHeadersExpanded, setIsHeadersExpanded] = useState(true);
+  const [isBodyExpanded, setIsBodyExpanded] = useState(true);
+  const [isResponseExpanded, setIsResponseExpanded] = useState(true);
+
+  useEffect(() => {
+    localStorage.setItem('sidebar-width', sidebarWidth.toString());
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      if (isResizing) {
+        const newWidth = e.clientX;
+        if (newWidth > 150 && newWidth < 600) {
+          setSidebarWidth(newWidth);
+        }
+      }
+    };
+    const handleMouseUp = () => setIsResizing(false);
+
+    if (isResizing) {
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    }
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isResizing]);
+
   useEffect(() => {
     localStorage.setItem('theme', theme);
     if (theme === 'dark') {
@@ -1035,10 +1069,27 @@ const App: React.FC = () => {
     }
   };
 
+  const renderGroupOptions = (items: ApiGroup[], level = 0): React.ReactNode[] => {
+    return items.flatMap(g => [
+      <option key={g.id} value={g.id}>
+        {'\u00A0'.repeat(level * 3)}{level > 0 ? '↳ ' : ''}{g.name}
+      </option>,
+      ...(g.groups ? renderGroupOptions(g.groups, level + 1) : [])
+    ]);
+  };
+
   return (
-    <div className={`flex h-screen ${theme === 'dark' ? 'dark' : ''} bg-white dark:bg-gray-900 text-gray-900 dark:text-white font-sans overflow-hidden`}>
+    <div className={`flex h-screen ${theme === 'dark' ? 'dark' : ''} bg-white dark:bg-gray-900 text-gray-900 dark:text-white font-sans overflow-hidden ${isResizing ? 'cursor-col-resize select-none' : ''}`}>
       {/* Sidebar */}
-      <div className="w-64 border-r border-gray-200 dark:border-gray-700 p-4 pt-12 flex flex-col shrink-0">
+      <div 
+        style={{ width: sidebarWidth }}
+        className="border-r border-gray-200 dark:border-gray-700 p-4 pt-12 flex flex-col shrink-0 relative"
+      >
+        <div 
+          onMouseDown={() => setIsResizing(true)}
+          className={`absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-blue-500/50 transition-colors z-20 ${isResizing ? 'bg-blue-500/50' : ''}`}
+          style={{ marginRight: '-0.5px' }}
+        />
         <div className="flex items-center justify-between mb-6 select-none" data-tauri-drag-region>
           <h1 className="text-xl font-bold flex items-center gap-2 pointer-events-none">
             <Send size={20} className="text-blue-500" />
@@ -1289,12 +1340,10 @@ const App: React.FC = () => {
                 <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">Group</label>
                 <select 
                   value={selectedGroupId}
-                  onChange={(e) => setSelectedGroupId(e.target.value)}
+                  onChange={(e) => moveRequest(activeRequest.id, e.target.value)}
                   className="w-full bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-3 py-1 outline-none focus:border-blue-500 text-sm"
                 >
-                  {groups.map(g => (
-                    <option key={g.id} value={g.id}>{g.name}</option>
-                  ))}
+                  {renderGroupOptions(groups)}
                 </select>
               </div>
             </div>
@@ -1389,159 +1438,203 @@ const App: React.FC = () => {
             )}
 
             <div>
-              <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">Headers</label>
-              <div className="space-y-2 mb-2">
-                {activeRequest.headers.map((h, i) => (
-                  <div key={i} className="flex gap-2 items-center">
-                    <input 
-                      type="checkbox"
-                      checked={h.enabled !== false}
-                      onChange={(e) => {
-                        const newHeaders = [...activeRequest.headers];
-                        newHeaders[i].enabled = e.target.checked;
-                        setActiveRequest({...activeRequest, headers: newHeaders});
-                      }}
-                      className="w-4 h-4 text-blue-600 bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 rounded focus:ring-blue-500"
-                    />
-                    <input 
-                      placeholder="Key"
-                      value={h.key}
-                      onChange={(e) => {
-                        const newHeaders = [...activeRequest.headers];
-                        newHeaders[i].key = e.target.value;
-                        setActiveRequest({...activeRequest, headers: newHeaders});
-                        checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'key' });
-                      }}
-                      onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'key' })}
-                      className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
-                    />
-                    <input 
-                      placeholder="Value"
-                      value={h.value}
-                      onChange={(e) => {
-                        const newHeaders = [...activeRequest.headers];
-                        newHeaders[i].value = e.target.value;
-                        setActiveRequest({...activeRequest, headers: newHeaders});
-                        checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'value' });
-                      }}
-                      onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'value' })}
-                      className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
-                    />
-                    <button onClick={() => {
-                      const newHeaders = activeRequest.headers.filter((_, idx) => idx !== i);
-                      setActiveRequest({...activeRequest, headers: newHeaders});
-                    }} className="text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400">
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <button 
-                onClick={() => setActiveRequest({...activeRequest, headers: [...activeRequest.headers, {key: '', value: '', enabled: true}]})}
-                className="text-xs text-blue-600 dark:text-blue-400 hover:text-blue-500 dark:hover:text-blue-300 flex items-center gap-1"
+              <div 
+                className="flex items-center gap-2 cursor-pointer select-none mb-2 group/header"
+                onClick={() => setIsHeadersExpanded(!isHeadersExpanded)}
               >
-                <Plus size={12} /> Add Header
-              </button>
-            </div>
-
-            <div className="flex-1 flex flex-col min-h-[200px]">
-              <div className="flex justify-between items-center mb-2">
-                <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase">Body (JSON)</label>
-                {jsonError ? (
-                  <span className="text-[10px] text-red-500 dark:text-red-400 flex items-center gap-1">
-                    <AlertCircle size={10} /> {jsonError}
-                  </span>
-                ) : activeRequest.body && (
-                  <span className="text-[10px] text-green-600 dark:text-green-400 flex items-center gap-1">
-                    <Check size={10} /> Valid JSON
+                <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase cursor-pointer">Headers</label>
+                <span className="text-gray-400 group-hover/header:text-gray-600 dark:group-hover/header:text-gray-300">
+                  {isHeadersExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+                {!isHeadersExpanded && activeRequest.headers.filter(h => h.key).length > 0 && (
+                  <span className="text-[10px] text-gray-400 dark:text-gray-500 font-normal lowercase">
+                    ({activeRequest.headers.filter(h => h.key).length} keys)
                   </span>
                 )}
               </div>
-              <div className={`relative flex-1 w-full bg-gray-50 dark:bg-gray-800 border ${jsonError ? 'border-red-500' : 'border-gray-200 dark:border-gray-700'} rounded overflow-hidden`}>
-                <pre 
-                  ref={preRef}
-                  className="absolute inset-0 p-3 m-0 font-mono text-sm leading-6 pointer-events-none whitespace-pre-wrap break-all overflow-hidden"
-                  style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
-                  dangerouslySetInnerHTML={{ __html: highlightJson(activeRequest.body) + (activeRequest.body.endsWith('\n') ? ' ' : '') }}
-                />
-                <textarea 
-                  value={activeRequest.body}
-                  onChange={(e) => {
-                    setActiveRequest({...activeRequest, body: e.target.value});
-                    validateJson(e.target.value);
-                    checkAutocomplete(e.target.value, e.target.selectionStart, 'body');
-                  }}
-                  onKeyDown={handleKeyDown}
-                  onScroll={handleScroll}
-                  className="absolute inset-0 w-full h-full p-3 m-0 font-mono text-sm leading-6 bg-transparent border-none outline-none resize-none caret-gray-900 dark:caret-white text-transparent selection:bg-blue-200/50 dark:selection:bg-blue-900/50 whitespace-pre-wrap break-all overflow-y-auto"
-                  style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
-                  placeholder='{ "key": "value" }'
-                  spellCheck={false}
-                />
+              
+              {isHeadersExpanded && (
+                <>
+                  <div className="space-y-2 mb-2">
+                    {activeRequest.headers.map((h, i) => (
+                      <div key={i} className="flex gap-2 items-center">
+                        <input 
+                          type="checkbox"
+                          checked={h.enabled !== false}
+                          onChange={(e) => {
+                            const newHeaders = [...activeRequest.headers];
+                            newHeaders[i].enabled = e.target.checked;
+                            setActiveRequest({...activeRequest, headers: newHeaders});
+                          }}
+                          className="w-4 h-4 text-blue-600 bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 rounded focus:ring-blue-500"
+                        />
+                        <input 
+                          placeholder="Key"
+                          value={h.key}
+                          onChange={(e) => {
+                            const newHeaders = [...activeRequest.headers];
+                            newHeaders[i].key = e.target.value;
+                            setActiveRequest({...activeRequest, headers: newHeaders});
+                            checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'key' });
+                          }}
+                          onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'key' })}
+                          className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
+                        />
+                        <input 
+                          placeholder="Value"
+                          value={h.value}
+                          onChange={(e) => {
+                            const newHeaders = [...activeRequest.headers];
+                            newHeaders[i].value = e.target.value;
+                            setActiveRequest({...activeRequest, headers: newHeaders});
+                            checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'value' });
+                          }}
+                          onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'value' })}
+                          className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
+                        />
+                        <button onClick={() => {
+                          const newHeaders = activeRequest.headers.filter((_, idx) => idx !== i);
+                          setActiveRequest({...activeRequest, headers: newHeaders});
+                        }} className="text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400">
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <button 
+                    onClick={() => setActiveRequest({...activeRequest, headers: [...activeRequest.headers, {key: '', value: '', enabled: true}]})}
+                    className="text-xs text-blue-600 dark:text-blue-400 hover:text-blue-500 dark:hover:text-blue-300 flex items-center gap-1"
+                  >
+                    <Plus size={12} /> Add Header
+                  </button>
+                </>
+              )}
+            </div>
+
+            <div className={`flex flex-col ${isBodyExpanded ? 'flex-1 min-h-[200px]' : ''}`}>
+              <div className="flex justify-between items-center mb-2">
+                <div 
+                  className="flex items-center gap-2 cursor-pointer select-none group/body"
+                  onClick={() => setIsBodyExpanded(!isBodyExpanded)}
+                >
+                  <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase cursor-pointer">Body (JSON)</label>
+                  <span className="text-gray-400 group-hover/body:text-gray-600 dark:group-hover/body:text-gray-300">
+                    {isBodyExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  </span>
+                </div>
+                {isBodyExpanded && (
+                  jsonError ? (
+                    <span className="text-[10px] text-red-500 dark:text-red-400 flex items-center gap-1">
+                      <AlertCircle size={10} /> {jsonError}
+                    </span>
+                  ) : activeRequest.body && (
+                    <span className="text-[10px] text-green-600 dark:text-green-400 flex items-center gap-1">
+                      <Check size={10} /> Valid JSON
+                    </span>
+                  )
+                )}
               </div>
-              <button 
-                onClick={() => {
-                  try {
-                    const formatted = JSON.stringify(JSON.parse(stripComments(activeRequest.body)), null, 2);
-                    setActiveRequest({...activeRequest, body: formatted});
-                    setJsonError(null);
-                  } catch {}
-                }}
-                className="mt-2 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white self-end bg-gray-100 dark:bg-gray-800 px-2 py-1 rounded"
-              >
-                Format JSON
-              </button>
+              
+              {isBodyExpanded && (
+                <>
+                  <div className={`relative flex-1 w-full bg-gray-50 dark:bg-gray-800 border ${jsonError ? 'border-red-500' : 'border-gray-200 dark:border-gray-700'} rounded overflow-hidden`}>
+                    <pre 
+                      ref={preRef}
+                      className="absolute inset-0 p-3 m-0 font-mono text-sm leading-6 pointer-events-none whitespace-pre-wrap break-all overflow-hidden"
+                      style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
+                      dangerouslySetInnerHTML={{ __html: highlightJson(activeRequest.body) + (activeRequest.body.endsWith('\n') ? ' ' : '') }}
+                    />
+                    <textarea 
+                      value={activeRequest.body}
+                      onChange={(e) => {
+                        setActiveRequest({...activeRequest, body: e.target.value});
+                        validateJson(e.target.value);
+                        checkAutocomplete(e.target.value, e.target.selectionStart, 'body');
+                      }}
+                      onKeyDown={handleKeyDown}
+                      onScroll={handleScroll}
+                      className="absolute inset-0 w-full h-full p-3 m-0 font-mono text-sm leading-6 bg-transparent border-none outline-none resize-none caret-gray-900 dark:caret-white text-transparent selection:bg-blue-200/50 dark:selection:bg-blue-900/50 whitespace-pre-wrap break-all overflow-y-auto"
+                      style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace' }}
+                      placeholder='{ "key": "value" }'
+                      spellCheck={false}
+                    />
+                  </div>
+                  <button 
+                    onClick={() => {
+                      try {
+                        const formatted = JSON.stringify(JSON.parse(stripComments(activeRequest.body)), null, 2);
+                        setActiveRequest({...activeRequest, body: formatted});
+                        setJsonError(null);
+                      } catch {}
+                    }}
+                    className="mt-2 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white self-end bg-gray-100 dark:bg-gray-800 px-2 py-1 rounded"
+                  >
+                    Format JSON
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
           <div className="w-1/2 p-4 flex flex-col overflow-hidden bg-gray-100 dark:bg-gray-950">
-            <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">Response</label>
-            {responses[activeRequest.id] ? (
-              <div className="flex-1 flex flex-col overflow-hidden">
-                <div className="flex justify-between items-center mb-2">
-                  <div className="flex flex-col">
-                    <div className="flex items-center gap-3">
-                      <span className={`text-sm font-bold ${responses[activeRequest.id].status < 400 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                        Status: {responses[activeRequest.id].status} {responses[activeRequest.id].statusText}
-                      </span>
-                      {responses[activeRequest.id].duration !== undefined && (
-                        <span className="text-xs text-gray-500 dark:text-gray-400">
-                          Time: {Math.round(responses[activeRequest.id].duration)} ms
+            <div 
+              className="flex items-center gap-2 cursor-pointer select-none mb-2 group/res"
+              onClick={() => setIsResponseExpanded(!isResponseExpanded)}
+            >
+              <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase cursor-pointer">Response</label>
+              <span className="text-gray-400 group-hover/res:text-gray-600 dark:group-hover/res:text-gray-300">
+                {isResponseExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              </span>
+            </div>
+            
+            {isResponseExpanded && (
+              responses[activeRequest.id] ? (
+                <div className="flex-1 flex flex-col overflow-hidden">
+                  <div className="flex justify-between items-center mb-2">
+                    <div className="flex flex-col">
+                      <div className="flex items-center gap-3">
+                        <span className={`text-sm font-bold ${responses[activeRequest.id].status < 400 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
+                          Status: {responses[activeRequest.id].status} {responses[activeRequest.id].statusText}
+                        </span>
+                        {responses[activeRequest.id].duration !== undefined && (
+                          <span className="text-xs text-gray-500 dark:text-gray-400">
+                            Time: {Math.round(responses[activeRequest.id].duration)} ms
+                          </span>
+                        )}
+                      </div>
+                      {responses[activeRequest.id].status >= 400 && activeRequest.url.includes('localhost') && (
+                        <span className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">
+                          Tip: If connection was reset, try using 127.0.0.1 instead of localhost
                         </span>
                       )}
                     </div>
-                    {responses[activeRequest.id].status >= 400 && activeRequest.url.includes('localhost') && (
-                      <span className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">
-                        Tip: If connection was reset, try using 127.0.0.1 instead of localhost
-                      </span>
+                    <button 
+                      onClick={() => {
+                        const data = responses[activeRequest.id].data;
+                        const text = typeof data === 'object' ? JSON.stringify(data, null, 2) : String(data);
+                        navigator.clipboard.writeText(text);
+                        alert('Response copied to clipboard!');
+                      }}
+                      className="text-xs text-gray-500 hover:text-blue-500 flex items-center gap-1 bg-gray-50 dark:bg-gray-800 px-2 py-1 rounded border border-gray-200 dark:border-gray-700"
+                    >
+                      <Copy size={12} /> Copy
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-y-auto bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-3 font-mono text-sm">
+                    {typeof responses[activeRequest.id].data === 'object' && responses[activeRequest.id].data !== null ? (
+                      <JsonView data={responses[activeRequest.id].data} isStreaming={responses[activeRequest.id].isStreaming} />
+                    ) : (
+                      <div className="whitespace-pre-wrap break-words text-red-500 dark:text-red-400">
+                        {String(responses[activeRequest.id].data)}
+                      </div>
                     )}
                   </div>
-                  <button 
-                    onClick={() => {
-                      const data = responses[activeRequest.id].data;
-                      const text = typeof data === 'object' ? JSON.stringify(data, null, 2) : String(data);
-                      navigator.clipboard.writeText(text);
-                      alert('Response copied to clipboard!');
-                    }}
-                    className="text-xs text-gray-500 hover:text-blue-500 flex items-center gap-1 bg-gray-50 dark:bg-gray-800 px-2 py-1 rounded border border-gray-200 dark:border-gray-700"
-                  >
-                    <Copy size={12} /> Copy
-                  </button>
                 </div>
-                <div className="flex-1 overflow-y-auto bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-3 font-mono text-sm">
-                  {typeof responses[activeRequest.id].data === 'object' && responses[activeRequest.id].data !== null ? (
-                    <JsonView data={responses[activeRequest.id].data} isStreaming={responses[activeRequest.id].isStreaming} />
-                  ) : (
-                    <div className="whitespace-pre-wrap break-words text-red-500 dark:text-red-400">
-                      {String(responses[activeRequest.id].data)}
-                    </div>
-                  )}
+              ) : (
+                <div className="flex-1 flex items-center justify-center text-gray-400 dark:text-gray-600 italic">
+                  {loadingIds.has(activeRequest.id) ? 'Sending request...' : 'Enter URL and click Send to see response'}
                 </div>
-              </div>
-            ) : (
-              <div className="flex-1 flex items-center justify-center text-gray-400 dark:text-gray-600 italic">
-                {loadingIds.has(activeRequest.id) ? 'Sending request...' : 'Enter URL and click Send to see response'}
-              </div>
+              )
             )}
           </div>
         </div>
