@@ -1,9 +1,29 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow, PhysicalSize } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
-import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal, ChevronRight, ChevronDown, Clock } from 'lucide-react';
+import { Send, Plus, Folder, Trash2, Check, AlertCircle, FolderPlus, Sun, Moon, Upload, Settings, X, Globe, Copy, Terminal, ChevronRight, ChevronDown, Clock, Download } from 'lucide-react';
+
+interface ApiParameter {
+  name: string;
+  type: string; // swagger type: string, integer, object, etc.
+  mappedType: number; // custom format type: 1, 2, 3, 7
+  description: string;
+  required: boolean;
+  isArray: boolean;
+  ref?: string;
+  example?: any;
+  properties?: ApiParameter[];
+}
+
+interface ApiRoute {
+  region: string;
+  backendType: string;
+  backendValue: string;
+  path: string;
+}
 
 interface ApiRequest {
   id: string;
@@ -16,6 +36,13 @@ interface ApiRequest {
   grpcMethod?: string;
   proto?: string;
   protoPath?: string;
+  description?: string;
+  version?: string;
+  action?: string;
+  requestParameters?: ApiParameter[];
+  responseParameters?: ApiParameter[];
+  groupName?: string;
+  routes?: ApiRoute[];
 }
 
 interface GrpcChunk {
@@ -61,16 +88,54 @@ const App: React.FC = () => {
     return saved ? JSON.parse(saved) : [{ id: 'default', name: 'My Collection', requests: [] }];
   });
 
-  const [activeRequest, setActiveRequest] = useState<ApiRequest>({
-    id: Date.now().toString(),
-    name: 'New Request',
-    method: 'GET',
-    url: '',
-    headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
-    body: '',
+  const [activeTabId, setActiveTabId] = useState<string | null>(() => {
+    return localStorage.getItem('active-tab-id');
   });
 
-  const [selectedGroupId, setSelectedGroupId] = useState<string>(groups[0].id);
+  const [tabs, setTabs] = useState<ApiRequest[]>(() => {
+    const saved = localStorage.getItem('open-tabs');
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(() => {
+    return localStorage.getItem('last-selected-group-id') || (groups[0]?.id || 'default');
+  });
+
+  const [activeRequest, setActiveRequest] = useState<ApiRequest>(() => {
+    const lastId = localStorage.getItem('active-tab-id');
+    const savedTabs = localStorage.getItem('open-tabs');
+    if (lastId && savedTabs) {
+      const parsedTabs: ApiRequest[] = JSON.parse(savedTabs);
+      const found = parsedTabs.find(t => t.id === lastId);
+      if (found) return found;
+    }
+    
+    const lastReqId = localStorage.getItem('last-active-request-id');
+    if (lastReqId) {
+      const findRequest = (items: ApiGroup[]): ApiRequest | null => {
+        for (const g of items) {
+          const found = g.requests.find(r => r.id === lastReqId);
+          if (found) return found;
+          if (g.groups) {
+            const subFound = findRequest(g.groups);
+            if (subFound) return subFound;
+          }
+        }
+        return null;
+      };
+      const found = findRequest(groups);
+      if (found) return found;
+    }
+    return {
+      id: Date.now().toString(),
+      name: 'New Request',
+      method: 'GET',
+      url: '',
+      headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+      body: '',
+    };
+  });
+
   const [responses, setResponses] = useState<Record<string, any>>({});
   const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
   const [jsonError, setJsonError] = useState<string | null>(null);
@@ -114,13 +179,194 @@ const App: React.FC = () => {
     return saved ? parseInt(saved, 10) : 260;
   });
   const [isResizing, setIsResizing] = useState(false);
-  const [isHeadersExpanded, setIsHeadersExpanded] = useState(true);
-  const [isBodyExpanded, setIsBodyExpanded] = useState(true);
-  const [isResponseExpanded, setIsResponseExpanded] = useState(true);
+  const [isHeadersExpanded, setIsHeadersExpanded] = useState(() => {
+    return localStorage.getItem('is-headers-expanded') !== 'false';
+  });
+  const [isHeadersBulkMode, setIsHeadersBulkMode] = useState(false);
+  const [headersBulkText, setHeadersBulkText] = useState('');
+  const [selectedHeaderIndices, setSelectedHeaderIndices] = useState<Set<number>>(new Set());
+  const [lastSelectedHeaderIndex, setLastSelectedHeaderIndex] = useState<number | null>(null);
+  const [isBodyExpanded, setIsBodyExpanded] = useState(() => {
+    return localStorage.getItem('is-body-expanded') !== 'false';
+  });
+  const [isResponseExpanded, setIsResponseExpanded] = useState(() => {
+    return localStorage.getItem('is-response-expanded') !== 'false';
+  });
+  const [isRouteExpanded, setIsRouteExpanded] = useState(false);
+  const [isImportMenuOpen, setIsImportMenuOpen] = useState(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [selectedExportRequestIds, setSelectedExportRequestIds] = useState<Set<string>>(new Set());
+  const [serviceCode, setServiceCode] = useState(() => {
+    return localStorage.getItem('service-code') || '';
+  });
+  const [selectedImportType, setSelectedImportType] = useState<'postman' | 'swagger' | null>(null);
+  const [recentSwaggerPaths, setRecentSwaggerPaths] = useState<string[]>(() => {
+    const saved = localStorage.getItem('recent-swagger-paths');
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  useEffect(() => {
+    localStorage.setItem('active-tab-id', activeTabId || '');
+    localStorage.setItem('open-tabs', JSON.stringify(tabs));
+  }, [activeTabId, tabs]);
+
+  const findGroupIdByRequestId = (requestId: string, items: ApiGroup[]): string | null => {
+    for (const group of items) {
+      if (group.requests.find(r => r.id === requestId)) return group.id;
+      if (group.groups) {
+        const foundId = findGroupIdByRequestId(requestId, group.groups);
+        if (foundId) return foundId;
+      }
+    }
+    return null;
+  };
+
+  const openTab = (req: ApiRequest) => {
+    setTabs(prev => {
+      if (prev.find(t => t.id === req.id)) return prev;
+      return [...prev, req];
+    });
+    setActiveTabId(req.id);
+    setActiveRequest(req);
+    
+    const gid = findGroupIdByRequestId(req.id, groups);
+    if (gid) setSelectedGroupId(gid);
+  };
+
+  const closeTab = (id: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const newTabs = tabs.filter(t => t.id !== id);
+    setTabs(newTabs);
+    
+    if (activeTabId === id) {
+      if (newTabs.length > 0) {
+        const nextTab = newTabs[newTabs.length - 1];
+        setActiveTabId(nextTab.id);
+        setActiveRequest(nextTab);
+      } else {
+        setActiveTabId(null);
+        const newReq = {
+          id: Date.now().toString(),
+          name: 'New Request',
+          method: 'GET',
+          url: '',
+          headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+          body: '',
+        };
+        setActiveRequest(newReq);
+      }
+    }
+  };
+
+  const duplicateTab = (tab: ApiRequest, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const newId = Date.now().toString() + Math.random().toString(36).substr(2, 5);
+    const newTab: ApiRequest = {
+      ...tab,
+      id: newId,
+      name: `${tab.name} (Copy)`
+    };
+    setTabs(prev => {
+      // Find current tab index to insert after
+      const currentIdx = prev.findIndex(t => t.id === tab.id);
+      const nextTabs = [...prev];
+      if (currentIdx !== -1) {
+        nextTabs.splice(currentIdx + 1, 0, newTab);
+      } else {
+        nextTabs.push(newTab);
+      }
+      return nextTabs;
+    });
+    setActiveTabId(newId);
+    setActiveRequest(newTab);
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'w') {
+        if (activeTabId) {
+          e.preventDefault();
+          closeTab(activeTabId);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeTabId, tabs]); // tabs added to ensure closeTab logic uses latest tabs if it were to
+
+  useEffect(() => {
+    localStorage.setItem('last-active-request-id', activeRequest.id);
+    localStorage.setItem('last-selected-group-id', selectedGroupId);
+    
+    // Sync activeRequest changes back to the active tab in tabs list
+    if (activeTabId === activeRequest.id) {
+      setTabs(prev => prev.map(t => t.id === activeRequest.id ? { ...activeRequest } : t));
+    }
+  }, [activeRequest, selectedGroupId, activeTabId]);
+
+  useEffect(() => {
+    // Restore and track window size
+    const handleWindowState = async () => {
+      // @ts-ignore
+      if (window.__TAURI_INTERNALS__) {
+        const win = getCurrentWindow();
+        const savedSize = localStorage.getItem('window-size');
+        if (savedSize) {
+          try {
+            const { width, height } = JSON.parse(savedSize);
+            await win.setSize(new PhysicalSize(width, height));
+          } catch (e) {
+            console.error('Failed to restore window size:', e);
+          }
+        }
+
+        // Use a debounce or simple interval to save size to avoid too many writes
+        const saveSize = async () => {
+          try {
+            const size = await win.innerSize();
+            localStorage.setItem('window-size', JSON.stringify({ width: size.width, height: size.height }));
+          } catch (e) {
+            console.error('Failed to save window size:', e);
+          }
+        };
+
+        const unlisten = await win.onResized(() => {
+          saveSize();
+        });
+        
+        return unlisten;
+      }
+    };
+
+    const unlistenPromise = handleWindowState();
+    return () => {
+      unlistenPromise.then(unlisten => unlisten?.());
+    };
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('recent-swagger-paths', JSON.stringify(recentSwaggerPaths));
+  }, [recentSwaggerPaths]);
+
+  useEffect(() => {
+    localStorage.setItem('service-code', serviceCode);
+  }, [serviceCode]);
 
   useEffect(() => {
     localStorage.setItem('sidebar-width', sidebarWidth.toString());
   }, [sidebarWidth]);
+
+  useEffect(() => {
+    localStorage.setItem('is-headers-expanded', isHeadersExpanded.toString());
+  }, [isHeadersExpanded]);
+
+  useEffect(() => {
+    localStorage.setItem('is-body-expanded', isBodyExpanded.toString());
+  }, [isBodyExpanded]);
+
+  useEffect(() => {
+    localStorage.setItem('is-response-expanded', isResponseExpanded.toString());
+  }, [isResponseExpanded]);
 
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
@@ -147,8 +393,10 @@ const App: React.FC = () => {
     localStorage.setItem('theme', theme);
     if (theme === 'dark') {
       document.documentElement.classList.add('dark');
+      document.documentElement.style.colorScheme = 'dark';
     } else {
       document.documentElement.classList.remove('dark');
+      document.documentElement.style.colorScheme = 'light';
     }
   }, [theme]);
 
@@ -183,6 +431,12 @@ const App: React.FC = () => {
   useEffect(() => {
     localStorage.setItem('expanded-groups', JSON.stringify(Array.from(expandedGroups)));
   }, [expandedGroups]);
+
+  useEffect(() => {
+    if (isHeadersBulkMode) {
+      setHeadersBulkText(headersToString(activeRequest.headers));
+    }
+  }, [activeRequest.id, isHeadersBulkMode]);
 
   useEffect(() => {
     // Auto-save activeRequest to groups
@@ -249,6 +503,100 @@ const App: React.FC = () => {
     // Preserve strings but remove single-line and multi-line comments
     return str.replace(/("(?:\\.|[^\\"])*")|\/\/.*|\/\*[\s\S]*?\*\//g, (_m, g1) => g1 ? g1 : "");
   };
+
+  const headersToString = (headers: { key: string; value: string; enabled?: boolean }[]) => {
+    return headers
+      .filter(h => h.key || h.value)
+      .map(h => `${h.enabled === false ? '// ' : ''}${h.key}: ${h.value}`)
+      .join('\n');
+  };
+
+  const stringToHeaders = (text: string) => {
+    const lines = text.split('\n').filter(line => line.trim());
+    if (lines.length === 0) return [{ key: '', value: '', enabled: true }];
+    
+    return lines.map(line => {
+      let enabled = true;
+      let cleaned = line.trim();
+      if (cleaned.startsWith('//')) {
+        enabled = false;
+        cleaned = cleaned.substring(2).trim();
+      }
+      const firstColon = cleaned.indexOf(':');
+      if (firstColon === -1) return { key: cleaned, value: '', enabled };
+      return {
+        key: cleaned.substring(0, firstColon).trim(),
+        value: cleaned.substring(firstColon + 1).trim(),
+        enabled
+      };
+    });
+  };
+
+  const handleHeaderRowClick = (e: React.MouseEvent, index: number) => {
+    const next = new Set(selectedHeaderIndices);
+    
+    if (e.shiftKey && lastSelectedHeaderIndex !== null) {
+      const start = Math.min(lastSelectedHeaderIndex, index);
+      const end = Math.max(lastSelectedHeaderIndex, index);
+      for (let i = start; i <= end; i++) {
+        next.add(i);
+      }
+    } else if (e.metaKey || e.ctrlKey) {
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      setLastSelectedHeaderIndex(index);
+    } else {
+      next.clear();
+      next.add(index);
+      setLastSelectedHeaderIndex(index);
+    }
+    
+    setSelectedHeaderIndices(next);
+  };
+
+  const handleHeaderPaste = (e: React.ClipboardEvent, index: number, _field: 'key' | 'value') => {
+    const text = e.clipboardData.getData('text/plain');
+    if (text.includes('\n')) {
+      e.preventDefault();
+      const newHeadersFromText = stringToHeaders(text);
+      const currentHeaders = [...activeRequest.headers];
+      
+      // 粘贴的位置在聚焦的位置下面
+      currentHeaders.splice(index + 1, 0, ...newHeadersFromText);
+      
+      setActiveRequest({ ...activeRequest, headers: currentHeaders });
+    }
+  };
+
+  const handleGlobalHeadersCopy = (e: ClipboardEvent) => {
+    // Only intercept if we have selections and the focus is not in an input that has its own selection
+    const activeEl = document.activeElement;
+    const isInput = activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA';
+    
+    if (selectedHeaderIndices.size > 0) {
+      // If we are in an input but no text is selected, or if we clicked the row gutter
+      const selection = window.getSelection()?.toString();
+      if (!selection || !isInput) {
+        e.preventDefault();
+        const selectedHeaders = Array.from(selectedHeaderIndices)
+          .sort((a, b) => a - b)
+          .map(i => activeRequest.headers[i])
+          .filter(Boolean);
+        
+        if (selectedHeaders.length > 0) {
+          const text = headersToString(selectedHeaders);
+          e.clipboardData?.setData('text/plain', text);
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    window.addEventListener('copy', handleGlobalHeadersCopy);
+    return () => {
+      window.removeEventListener('copy', handleGlobalHeadersCopy);
+    };
+  }, [selectedHeaderIndices, activeRequest.headers]);
 
   const validateJson = (val: string) => {
     if (!val) {
@@ -807,6 +1155,358 @@ const App: React.FC = () => {
     alert('grpcurl command copied to clipboard!');
   };
 
+  const processSwaggerContent = (content: any, filePath?: string) => {
+    const paths = content.paths || {};
+    const groupMap: Record<string, ApiRequest[]> = {};
+    const ungroupedRequests: ApiRequest[] = [];
+    
+    const definitions = content.definitions || content.components?.schemas || {};
+    const globalVersion = content.info?.version || '2025-01-01';
+    let detectedVersion: string | null = null;
+
+    const mapIdlType = (type: string, format?: string): number => {
+      if (type === 'string') return 1;
+      if (type === 'integer') return format === 'int64' ? 3 : 2;
+      if (type === 'boolean') return 5;
+      if (type === 'number') return 2;
+      if (type === 'object' || !type) return 7;
+      return 1;
+    };
+
+    const resolveSchema = (schema: any): any => {
+      if (!schema) return null;
+      if (schema.$ref) {
+        const refPath = schema.$ref.split('/');
+        const refName = refPath[refPath.length - 1];
+        return { ...definitions[refName], _refName: refName };
+      }
+      return schema;
+    };
+
+    const parseParameters = (schema: any, depth = 0): ApiParameter[] => {
+      if (depth > 3) return [];
+      const resolved = resolveSchema(schema);
+      if (!resolved) return [];
+
+      const props = resolved.properties || {};
+      return Object.entries(props).map(([key, propSchema]: [string, any]) => {
+        const pResolved = resolveSchema(propSchema);
+        return {
+          name: key,
+          type: pResolved?.type || 'object',
+          mappedType: mapIdlType(pResolved?.type, pResolved?.format),
+          description: pResolved?.description || '',
+          required: resolved.required?.includes(key) || false,
+          isArray: pResolved?.type === 'array',
+          ref: propSchema.$ref ? propSchema.$ref.split('/').pop() : (pResolved?.items?.$ref ? pResolved.items.$ref.split('/').pop() : ''),
+          example: pResolved?.example || '',
+          properties: pResolved?.type === 'object' ? parseParameters(pResolved, depth + 1) : (pResolved?.type === 'array' ? parseParameters(pResolved.items, depth + 1) : [])
+        };
+      });
+    };
+
+    const generateExampleFromSchema = (schema: any, depth = 0): any => {
+      if (depth > 5) return null;
+      const resolved = resolveSchema(schema);
+      if (!resolved) return null;
+
+      if (resolved.example) return resolved.example;
+      if (resolved.default) return resolved.default;
+
+      if (resolved.type === 'object' || resolved.properties) {
+        const obj: any = {};
+        const props = resolved.properties || {};
+        Object.entries(props).forEach(([key, propSchema]: [string, any]) => {
+          obj[key] = generateExampleFromSchema(propSchema, depth + 1);
+        });
+        return obj;
+      }
+
+      if (resolved.type === 'array') {
+        const items = resolved.items;
+        return [generateExampleFromSchema(items, depth + 1)];
+      }
+
+      if (resolved.type === 'string') return resolved.format === 'date-time' ? new Date().toISOString() : 'string';
+      if (resolved.type === 'number' || resolved.type === 'integer') return 0;
+      if (resolved.type === 'boolean') return true;
+
+      return null;
+    };
+
+    let baseUrl = '';
+    if (content.servers && content.servers.length > 0) {
+      baseUrl = content.servers[0].url;
+    } else if (content.host) {
+      baseUrl = `${content.schemes?.[0] || 'http'}://${content.host}${content.basePath || ''}`;
+    }
+
+    try {
+      Object.entries(paths).forEach(([path, methods]: [string, any]) => {
+        Object.entries(methods).forEach(([method, detail]: [string, any]) => {
+          const upperMethod = method.toUpperCase();
+          if (['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(upperMethod)) {
+            // Version check
+            const apiVersion = detail['x-version'] || detail.version || globalVersion;
+            if (detectedVersion === null) {
+              detectedVersion = apiVersion;
+            } else if (detectedVersion !== apiVersion) {
+              throw new Error(`Version mismatch detected: "${detectedVersion}" vs "${apiVersion}" at ${upperMethod} ${path}`);
+            }
+
+            let body = '';
+            let requestParams: ApiParameter[] = [];
+            
+            // Try to get body from requestBody (OpenAPI 3) or parameters (Swagger 2)
+            if (detail.requestBody) {
+              const jsonContent = detail.requestBody.content?.['application/json'];
+              if (jsonContent) {
+                requestParams = parseParameters(jsonContent.schema);
+                const example = jsonContent.example || (jsonContent.examples ? Object.values(jsonContent.examples)[0] : null);
+                if (example) {
+                  body = JSON.stringify(example, null, 2);
+                } else if (jsonContent.schema) {
+                  const generated = generateExampleFromSchema(jsonContent.schema);
+                  body = generated ? JSON.stringify(generated, null, 2) : '{}';
+                }
+              }
+            } else if (detail.parameters) {
+              const bodyParam = detail.parameters.find((p: any) => p.in === 'body');
+              if (bodyParam) {
+                requestParams = parseParameters(bodyParam.schema);
+                const example = bodyParam.schema?.example || bodyParam.example;
+                if (example) {
+                  body = JSON.stringify(example, null, 2);
+                } else if (bodyParam.schema) {
+                  const generated = generateExampleFromSchema(bodyParam.schema);
+                  body = generated ? JSON.stringify(generated, null, 2) : '{}';
+                }
+              }
+            }
+
+            // Responses
+            let responseParams: ApiParameter[] = [];
+            const successRes = detail.responses?.['200'] || detail.responses?.['201'] || detail.responses?.default;
+            if (successRes) {
+              const resSchema = successRes.schema || successRes.content?.['application/json']?.schema;
+              if (resSchema) {
+                responseParams = parseParameters(resSchema);
+              }
+            }
+
+            const action = detail.operationId || detail.summary || `${upperMethod}_${path.replace(/\//g, '_')}`;
+            const tag = detail.tags && detail.tags.length > 0 ? detail.tags[0] : null;
+
+            const fullUrl = (baseUrl + path).replace(/\/+/g, '/').replace('http:/', 'http://').replace('https:/', 'https://');
+            let hostname = '';
+            let pathname = path;
+            try {
+              const urlObj = new URL(fullUrl);
+              hostname = urlObj.hostname;
+              pathname = urlObj.pathname;
+            } catch {
+              hostname = "";
+            }
+
+            const req: ApiRequest = {
+              id: Math.random().toString(36).substr(2, 9),
+              name: detail.summary || detail.operationId || `${upperMethod} ${path}`,
+              method: upperMethod,
+              url: fullUrl,
+              headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+              body: body,
+              description: detail.description || '',
+              version: apiVersion,
+              action: action,
+              requestParameters: requestParams,
+              responseParameters: responseParams,
+              groupName: tag || 'Default',
+              routes: [
+                {
+                  region: "cn-beijing",
+                  backendType: "http",
+                  backendValue: hostname,
+                  path: pathname
+                }
+              ]
+            };
+
+            if (tag) {
+              if (!groupMap[tag]) groupMap[tag] = [];
+              groupMap[tag].push(req);
+            } else {
+              ungroupedRequests.push(req);
+            }
+          }
+        });
+      });
+    } catch (err: any) {
+      alert(`Import failed: ${err.message}`);
+      return;
+    }
+
+    const subGroups: ApiGroup[] = Object.entries(groupMap).map(([tagName, requests]) => ({
+      id: Math.random().toString(36).substr(2, 9),
+      name: tagName,
+      requests,
+      groups: []
+    }));
+
+    const newGroup: ApiGroup = {
+      id: Date.now().toString(),
+      name: content.info?.title || (filePath ? filePath.split('/').pop() : 'Swagger Import'),
+      requests: ungroupedRequests,
+      groups: subGroups
+    };
+
+    setGroups(prev => [...prev, newGroup]);
+    setSelectedGroupId(newGroup.id);
+    
+    if (filePath) {
+      setRecentSwaggerPaths(prev => {
+        const filtered = prev.filter(p => p !== filePath);
+        return [filePath, ...filtered].slice(0, 5);
+      });
+    }
+
+    alert(`Successfully imported Swagger/OpenAPI: "${newGroup.name}" with ${subGroups.length} groups`);
+  };
+
+  const handleSwaggerImport = async (path?: string) => {
+    try {
+      let targetPath = path;
+      // @ts-ignore
+      if (!targetPath && window.__TAURI_INTERNALS__) {
+        const selected = await open({
+          filters: [{ name: 'Swagger JSON', extensions: ['json'] }]
+        });
+        if (selected && typeof selected === 'string') {
+          targetPath = selected;
+        }
+      }
+
+      if (targetPath) {
+        const contentStr = await readTextFile(targetPath);
+        const content = JSON.parse(contentStr);
+        if (content.swagger || content.openapi) {
+          processSwaggerContent(content, targetPath);
+        } else {
+          alert('The selected file is not a valid Swagger/OpenAPI JSON.');
+        }
+      }
+    } catch (err) {
+      console.error('Swagger import error:', err);
+      alert('Failed to import Swagger file.');
+    }
+  };
+
+  const mapParametersToExport = (params: ApiParameter[]): any[] => {
+    return params.map((p, index) => ({
+      Name: p.name,
+      Type: p.mappedType,
+      ParameterType: { $ref: p.ref || "" },
+      Example: typeof p.example === 'object' ? JSON.stringify(p.example) : String(p.example || ""),
+      Description: p.description,
+      IsRequired: p.required ? 1 : 0,
+      DefaultValue: "",
+      IsArray: p.isArray ? 1 : 0,
+      ArrayElementMaxCount: null,
+      IsEnum: 0,
+      EnumValue: "",
+      RegPattern: "",
+      MaxLength: 0,
+      MinLength: 0,
+      MaxValue: "",
+      MinValue: "",
+      IsTrailCollect: 1,
+      OpenStatus: 1,
+      SortNumber: index + 1,
+      SplitType: 0,
+      Location: 0,
+      LocationMulti: "2"
+    }));
+  };
+
+  const handleExport = async () => {
+    if (!serviceCode) {
+      alert('Please enter ServiceCode');
+      return;
+    }
+
+    const exportData = {
+      TemplateVersion: "1.0.0",
+      ServiceCode: serviceCode,
+      Version: activeRequest.version || "2025-01-01",
+      ApiList: groups.flatMap(group => {
+        const allReqs: ApiRequest[] = [];
+        const collectReqs = (g: ApiGroup) => {
+          allReqs.push(...g.requests.filter(r => selectedExportRequestIds.has(r.id)));
+          g.groups?.forEach(collectReqs);
+        };
+        collectReqs(group);
+        
+        return allReqs.map(req => ({
+          Action: req.action || req.name,
+          NameCn: req.name,
+          OperationType: 5,
+          Description: req.description || "",
+          IsDataIntensive: 0,
+          Timeout: 30000,
+          FlowControlUnit: 0,
+          QpsLimit: 0,
+          AccountDefaultQpsLimit: 0,
+          AccountQpsLimit: "",
+          DemoGroup: [
+            {
+              Name: "",
+              Description: "",
+              Request: `${req.method} ${req.url}\n\n${req.body}`,
+              Response: ""
+            }
+          ],
+          IsBroken: 0,
+          EnableAccountLevelLimit: false,
+          IsAuth: 1,
+          IsInner: 0,
+          ApiGroup: { $ref: req.groupName || group.name },
+          Route: (req.routes || [
+            {
+              region: "cn-beijing",
+              backendType: "http",
+              backendValue: (() => { try { return new URL(req.url).hostname; } catch { return ""; } })(),
+              path: (() => { try { return new URL(req.url).pathname; } catch { return req.url; } })(),
+            }
+          ]).map(r => ({
+            Region: r.region,
+            BackendType: r.backendType,
+            BackendValue: r.backendValue,
+            Path: r.path,
+            ZtiState: 0,
+            SubConditionRoutes: [],
+            IsConditionRoute: false,
+            ConditionRoutes: []
+          })),
+          RequestParameters: mapParametersToExport(req.requestParameters || []),
+          ResponseParameters: mapParametersToExport(req.responseParameters || []),
+          CommonErrorCode: [],
+          ApiErrorCode: [],
+          OperationObjectList: []
+        }));
+      })
+    };
+
+    const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${serviceCode}_export_${new Date().toISOString().split('T')[0]}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setIsExportModalOpen(false);
+  };
+
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -818,6 +1518,10 @@ const App: React.FC = () => {
         
         // Basic Postman v2.1 collection parsing
         if (content.info && content.item) {
+          if (selectedImportType === 'swagger') {
+            alert('This looks like a Postman collection, but you selected Swagger. Please choose the correct format.');
+            return;
+          }
           const parseItems = (items: any[]): { requests: ApiRequest[], groups: ApiGroup[] } => {
             const requests: ApiRequest[] = [];
             const groups: ApiGroup[] = [];
@@ -863,12 +1567,18 @@ const App: React.FC = () => {
           setGroups([...groups, newGroup]);
           setSelectedGroupId(newGroup.id);
           alert(`Successfully imported collection "${newGroup.name}" with nested folders`);
+        } else if (content.swagger || content.openapi) {
+          if (selectedImportType === 'postman') {
+            alert('This looks like a Swagger/OpenAPI file, but you selected Postman. Please choose the correct format.');
+            return;
+          }
+          processSwaggerContent(content);
         } else {
-          alert('Invalid Postman collection format. Please ensure it is a v2.1 JSON export.');
+          alert('Invalid format. Please ensure it is a Postman v2.1 or Swagger/OpenAPI JSON export.');
         }
       } catch (err) {
         console.error('Import error:', err);
-        alert('Failed to parse Postman collection. Please check the file.');
+        alert('Failed to parse JSON file. Please check the format.');
       }
     };
     reader.readAsText(file);
@@ -1111,7 +1821,7 @@ const App: React.FC = () => {
               <FolderPlus size={18} />
             </button>
             <button 
-              onClick={() => setActiveRequest({
+              onClick={() => openTab({
                 id: Date.now().toString(),
                 name: 'New Request',
                 method: 'GET',
@@ -1196,6 +1906,7 @@ const App: React.FC = () => {
                 group={group}
                 activeRequest={activeRequest}
                 setActiveRequest={setActiveRequest}
+                openTab={openTab}
                 selectedGroupId={selectedGroupId}
                 setSelectedGroupId={setSelectedGroupId}
                 expandedGroups={expandedGroups}
@@ -1240,12 +1951,78 @@ const App: React.FC = () => {
               <Terminal size={18} />
             </button>
             <button 
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => setIsExportModalOpen(true)}
               className="p-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 cursor-pointer transition-colors z-10"
-              title="Import Postman Collection"
+              title="Export to Custom JSON"
             >
               <Upload size={18} />
             </button>
+            <div className="relative">
+              <button 
+                onClick={() => setIsImportMenuOpen(!isImportMenuOpen)}
+                className={`p-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded text-gray-500 dark:text-gray-400 cursor-pointer transition-colors z-10 ${isImportMenuOpen ? 'bg-gray-100 dark:bg-gray-800 text-blue-500' : ''}`}
+                title="Import"
+              >
+                <Download size={18} />
+              </button>
+              
+              {isImportMenuOpen && (
+                <div className="absolute bottom-full mb-2 left-0 w-48 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded shadow-xl py-1 z-50 animate-in fade-in slide-in-from-bottom-2 duration-200">
+                  <div className="px-3 py-1 text-[10px] font-bold text-gray-400 uppercase tracking-wider border-b border-gray-100 dark:border-gray-700 mb-1">
+                    Select Format
+                  </div>
+                  <button 
+                    onClick={() => {
+                      setSelectedImportType('postman');
+                      setIsImportMenuOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2 transition-colors"
+                  >
+                    <div className="w-1.5 h-1.5 rounded-full bg-orange-500" />
+                    Postman Collection
+                  </button>
+                  <button 
+                    onClick={() => {
+                      setSelectedImportType('swagger');
+                      setIsImportMenuOpen(false);
+                      // @ts-ignore
+                      if (window.__TAURI_INTERNALS__) {
+                        handleSwaggerImport();
+                      } else {
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs hover:bg-gray-50 dark:hover:bg-gray-700 flex items-center gap-2 transition-colors"
+                  >
+                    <div className="w-1.5 h-1.5 rounded-full bg-green-500" />
+                    Swagger / OpenAPI
+                  </button>
+
+                  {recentSwaggerPaths.length > 0 && (
+                    <>
+                      <div className="px-3 py-1 text-[10px] font-bold text-gray-400 uppercase tracking-wider border-t border-gray-100 dark:border-gray-700 mt-1">
+                        Recent Swagger
+                      </div>
+                      {recentSwaggerPaths.map(path => (
+                        <button 
+                          key={path}
+                          onClick={() => {
+                            setIsImportMenuOpen(false);
+                            handleSwaggerImport(path);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-[10px] hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-400 truncate flex items-center gap-2 transition-colors"
+                          title={path}
+                        >
+                          <Clock size={10} className="shrink-0" />
+                          <span className="truncate">{path.split('/').pop()}</span>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
           <div className="text-[10px] text-gray-400 dark:text-gray-600 font-medium pr-2 whitespace-nowrap">
             v0.1.0
@@ -1255,8 +2032,62 @@ const App: React.FC = () => {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col overflow-hidden">
+        {/* Tabs Bar */}
+        <div className="flex items-center bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 overflow-x-auto no-scrollbar pt-10" data-tauri-drag-region>
+          {tabs.map((tab) => (
+            <div 
+              key={tab.id}
+              onClick={() => {
+                setActiveTabId(tab.id);
+                setActiveRequest(tab);
+                const gid = findGroupIdByRequestId(tab.id, groups);
+                if (gid) setSelectedGroupId(gid);
+              }}
+              className={`flex items-center gap-2 px-4 py-2 border-r border-gray-200 dark:border-gray-700 cursor-pointer min-w-[120px] max-w-[200px] group transition-colors ${activeTabId === tab.id ? 'bg-white dark:bg-gray-800' : 'hover:bg-gray-100 dark:hover:bg-gray-800/50'}`}
+            >
+              <span className={`text-[9px] font-bold shrink-0 ${
+                tab.method === 'GET' ? 'text-green-600' : 
+                tab.method === 'POST' ? 'text-yellow-600' : 
+                tab.method === 'PUT' ? 'text-blue-600' : 
+                tab.method === 'DELETE' ? 'text-red-600' : 'text-gray-500'
+              }`}>{tab.method}</span>
+              <span className={`text-xs truncate flex-1 ${activeTabId === tab.id ? 'font-medium' : 'text-gray-500'}`}>{tab.name}</span>
+              <div className="flex gap-0.5 group-hover:opacity-100 opacity-0 transition-opacity">
+                <button 
+                  onClick={(e) => duplicateTab(tab, e)}
+                  className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400"
+                  title="Duplicate Tab"
+                >
+                  <Copy size={12} />
+                </button>
+                <button 
+                  onClick={(e) => closeTab(tab.id, e)}
+                  className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400"
+                  title="Close Tab"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          ))}
+          <button 
+            onClick={() => openTab({
+              id: Date.now().toString(),
+              name: 'New Request',
+              method: 'GET',
+              url: '',
+              headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+              body: '',
+            })}
+            className="p-3 text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-800/50 transition-colors"
+            title="New Tab"
+          >
+            <Plus size={16} />
+          </button>
+        </div>
+
         {/* Request Header */}
-        <div className="p-4 pt-12 border-b border-gray-200 dark:border-gray-700 flex gap-2 select-none" data-tauri-drag-region>
+        <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex gap-2 select-none">
           <select 
             value={activeRequest.method}
             onChange={(e) => setActiveRequest({...activeRequest, method: e.target.value})}
@@ -1348,6 +2179,12 @@ const App: React.FC = () => {
               </div>
             </div>
 
+            {activeRequest.description && (
+              <div className="bg-amber-50 dark:bg-amber-900/10 border border-amber-100 dark:border-amber-900/30 rounded p-2 text-[10px] text-amber-700 dark:text-amber-400 italic">
+                {activeRequest.description}
+              </div>
+            )}
+
             {activeRequest.method === 'gRPC' && (
               <div className="space-y-4 p-4 bg-blue-50/30 dark:bg-blue-900/10 rounded-lg border border-blue-100 dark:border-blue-900/30">
                 <div className="grid grid-cols-2 gap-4">
@@ -1438,76 +2275,215 @@ const App: React.FC = () => {
             )}
 
             <div>
-              <div 
-                className="flex items-center gap-2 cursor-pointer select-none mb-2 group/header"
-                onClick={() => setIsHeadersExpanded(!isHeadersExpanded)}
-              >
-                <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase cursor-pointer">Headers</label>
-                <span className="text-gray-400 group-hover/header:text-gray-600 dark:group-hover/header:text-gray-300">
-                  {isHeadersExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                </span>
-                {!isHeadersExpanded && activeRequest.headers.filter(h => h.key).length > 0 && (
-                  <span className="text-[10px] text-gray-400 dark:text-gray-500 font-normal lowercase">
-                    ({activeRequest.headers.filter(h => h.key).length} keys)
+              <div className="flex items-center justify-between mb-2">
+                <div 
+                  className="flex items-center gap-2 cursor-pointer select-none group/header"
+                  onClick={() => setIsHeadersExpanded(!isHeadersExpanded)}
+                >
+                  <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase cursor-pointer">Headers</label>
+                  <span className="text-gray-400 group-hover/header:text-gray-600 dark:group-hover/header:text-gray-300">
+                    {isHeadersExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                   </span>
+                  {!isHeadersExpanded && activeRequest.headers.filter(h => h.key).length > 0 && (
+                    <span className="text-[10px] text-gray-400 dark:text-gray-500 font-normal lowercase">
+                      ({activeRequest.headers.filter(h => h.key).length} keys)
+                    </span>
+                  )}
+                </div>
+                {isHeadersExpanded && (
+                  <div className="flex gap-2">
+                    <button 
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigator.clipboard.writeText(headersToString(activeRequest.headers));
+                        alert('Headers copied to clipboard!');
+                      }}
+                      className="text-[10px] text-gray-500 hover:text-blue-500 flex items-center gap-1"
+                      title="Copy all headers"
+                    >
+                      <Copy size={12} /> Copy
+                    </button>
+                    <button 
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isHeadersBulkMode) {
+                          // Switching back to table mode
+                        } else {
+                          setHeadersBulkText(headersToString(activeRequest.headers));
+                        }
+                        setIsHeadersBulkMode(!isHeadersBulkMode);
+                      }}
+                      className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline"
+                    >
+                      {isHeadersBulkMode ? 'Table Edit' : 'Bulk Edit'}
+                    </button>
+                  </div>
                 )}
               </div>
               
               {isHeadersExpanded && (
-                <>
-                  <div className="space-y-2 mb-2">
-                    {activeRequest.headers.map((h, i) => (
-                      <div key={i} className="flex gap-2 items-center">
-                        <input 
-                          type="checkbox"
-                          checked={h.enabled !== false}
-                          onChange={(e) => {
-                            const newHeaders = [...activeRequest.headers];
-                            newHeaders[i].enabled = e.target.checked;
+                isHeadersBulkMode ? (
+                  <textarea
+                    value={headersBulkText}
+                    onChange={(e) => {
+                      setHeadersBulkText(e.target.value);
+                      setActiveRequest({ ...activeRequest, headers: stringToHeaders(e.target.value) });
+                    }}
+                    placeholder="Key: Value (Use // to comment out)"
+                    className="w-full h-32 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded p-2 text-xs font-mono outline-none focus:border-blue-500"
+                    spellCheck={false}
+                  />
+                ) : (
+                  <>
+                    <div className="space-y-1 mb-2">
+                      {activeRequest.headers.map((h, i) => (
+                        <div 
+                          key={i} 
+                          className={`flex gap-2 items-center p-1 rounded transition-colors ${selectedHeaderIndices.has(i) ? 'bg-blue-50 dark:bg-blue-900/20' : ''}`}
+                        >
+                          <div 
+                            className="w-5 text-[10px] text-gray-400 select-none cursor-pointer hover:text-blue-500 font-mono text-center"
+                            onClick={(e) => handleHeaderRowClick(e, i)}
+                          >
+                            {i + 1}
+                          </div>
+                          <input 
+                            type="checkbox"
+                            checked={h.enabled !== false}
+                            onChange={(e) => {
+                              const newHeaders = [...activeRequest.headers];
+                              newHeaders[i].enabled = e.target.checked;
+                              setActiveRequest({...activeRequest, headers: newHeaders});
+                            }}
+                            className="custom-checkbox w-4 h-4 shrink-0"
+                          />
+                          <input 
+                            placeholder="Key"
+                            value={h.key}
+                            onFocus={() => {
+                              if (!selectedHeaderIndices.has(i)) {
+                                setSelectedHeaderIndices(new Set([i]));
+                                setLastSelectedHeaderIndex(i);
+                              }
+                            }}
+                            onPaste={(e) => handleHeaderPaste(e, i, 'key')}
+                            onChange={(e) => {
+                              const newHeaders = [...activeRequest.headers];
+                              newHeaders[i].key = e.target.value;
+                              setActiveRequest({...activeRequest, headers: newHeaders});
+                              checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'key' });
+                            }}
+                            onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'key' })}
+                            className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
+                          />
+                          <input 
+                            placeholder="Value"
+                            value={h.value}
+                            onFocus={() => {
+                              if (!selectedHeaderIndices.has(i)) {
+                                setSelectedHeaderIndices(new Set([i]));
+                                setLastSelectedHeaderIndex(i);
+                              }
+                            }}
+                            onPaste={(e) => handleHeaderPaste(e, i, 'value')}
+                            onChange={(e) => {
+                              const newHeaders = [...activeRequest.headers];
+                              newHeaders[i].value = e.target.value;
+                              setActiveRequest({...activeRequest, headers: newHeaders});
+                              checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'value' });
+                            }}
+                            onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'value' })}
+                            className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
+                          />
+                          <button onClick={() => {
+                            const newHeaders = activeRequest.headers.filter((_, idx) => idx !== i);
                             setActiveRequest({...activeRequest, headers: newHeaders});
-                          }}
-                          className="w-4 h-4 text-blue-600 bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 rounded focus:ring-blue-500"
-                        />
-                        <input 
-                          placeholder="Key"
-                          value={h.key}
-                          onChange={(e) => {
-                            const newHeaders = [...activeRequest.headers];
-                            newHeaders[i].key = e.target.value;
-                            setActiveRequest({...activeRequest, headers: newHeaders});
-                            checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'key' });
-                          }}
-                          onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'key' })}
-                          className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
-                        />
-                        <input 
-                          placeholder="Value"
-                          value={h.value}
-                          onChange={(e) => {
-                            const newHeaders = [...activeRequest.headers];
-                            newHeaders[i].value = e.target.value;
-                            setActiveRequest({...activeRequest, headers: newHeaders});
-                            checkAutocomplete(e.target.value, e.target.selectionStart || 0, { type: 'header', index: i, field: 'value' });
-                          }}
-                          onKeyDown={(e) => handleInputKeyDown(e, { type: 'header', index: i, field: 'value' })}
-                          className={`flex-1 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm ${h.enabled === false ? 'opacity-50 grayscale' : ''}`}
-                        />
-                        <button onClick={() => {
-                          const newHeaders = activeRequest.headers.filter((_, idx) => idx !== i);
-                          setActiveRequest({...activeRequest, headers: newHeaders});
-                        }} className="text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400">
-                          <Trash2 size={14} />
-                        </button>
+                          }} className="text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400 shrink-0">
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <button 
+                      onClick={() => setActiveRequest({...activeRequest, headers: [...activeRequest.headers, {key: '', value: '', enabled: true}]})}
+                      className="text-xs text-blue-600 dark:text-blue-400 hover:text-blue-500 dark:hover:text-blue-300 flex items-center gap-1"
+                    >
+                      <Plus size={12} /> Add Header
+                    </button>
+                  </>
+                )
+              )}
+            </div>
+
+            {/* Routes Section */}
+            <div>
+              <div 
+                className="flex items-center gap-2 cursor-pointer select-none mb-2 group/route"
+                onClick={() => setIsRouteExpanded(!isRouteExpanded)}
+              >
+                <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase cursor-pointer">Route</label>
+                <span className="text-gray-400 group-hover/route:text-gray-600 dark:group-hover/route:text-gray-300">
+                  {isRouteExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+              </div>
+              
+              {isRouteExpanded && (
+                <div className="space-y-3 p-3 bg-gray-50 dark:bg-gray-800/50 rounded border border-gray-200 dark:border-gray-700">
+                  {(activeRequest.routes || [{ region: 'cn-beijing', backendType: 'http', backendValue: '', path: '' }]).map((route, idx) => (
+                    <div key={idx} className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[10px] text-gray-400 uppercase font-bold mb-1 block">Region</label>
+                          <input 
+                            value={route.region}
+                            onChange={(e) => {
+                              const newRoutes = [...(activeRequest.routes || [{ region: 'cn-beijing', backendType: 'http', backendValue: '', path: '' }])];
+                              newRoutes[idx].region = e.target.value;
+                              setActiveRequest({ ...activeRequest, routes: newRoutes });
+                            }}
+                            className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-gray-400 uppercase font-bold mb-1 block">Backend Type</label>
+                          <input 
+                            value={route.backendType}
+                            onChange={(e) => {
+                              const newRoutes = [...(activeRequest.routes || [{ region: 'cn-beijing', backendType: 'http', backendValue: '', path: '' }])];
+                              newRoutes[idx].backendType = e.target.value;
+                              setActiveRequest({ ...activeRequest, routes: newRoutes });
+                            }}
+                            className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none"
+                          />
+                        </div>
                       </div>
-                    ))}
-                  </div>
-                  <button 
-                    onClick={() => setActiveRequest({...activeRequest, headers: [...activeRequest.headers, {key: '', value: '', enabled: true}]})}
-                    className="text-xs text-blue-600 dark:text-blue-400 hover:text-blue-500 dark:hover:text-blue-300 flex items-center gap-1"
-                  >
-                    <Plus size={12} /> Add Header
-                  </button>
-                </>
+                      <div>
+                        <label className="text-[10px] text-gray-400 uppercase font-bold mb-1 block">Backend Value</label>
+                        <input 
+                          value={route.backendValue}
+                          onChange={(e) => {
+                            const newRoutes = [...(activeRequest.routes || [{ region: 'cn-beijing', backendType: 'http', backendValue: '', path: '' }])];
+                            newRoutes[idx].backendValue = e.target.value;
+                            setActiveRequest({ ...activeRequest, routes: newRoutes });
+                          }}
+                          className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-gray-400 uppercase font-bold mb-1 block">Path</label>
+                        <input 
+                          value={route.path}
+                          onChange={(e) => {
+                            const newRoutes = [...(activeRequest.routes || [{ region: 'cn-beijing', backendType: 'http', backendValue: '', path: '' }])];
+                            newRoutes[idx].path = e.target.value;
+                            setActiveRequest({ ...activeRequest, routes: newRoutes });
+                          }}
+                          className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
 
@@ -1646,6 +2622,17 @@ const App: React.FC = () => {
         environments={environments}
         setEnvironments={setEnvironments}
         setDeleteConfirm={setDeleteConfirm}
+      />
+
+      <ExportModal 
+        isOpen={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        serviceCode={serviceCode}
+        setServiceCode={setServiceCode}
+        onExport={handleExport}
+        groups={groups}
+        selectedRequestIds={selectedExportRequestIds}
+        setSelectedRequestIds={setSelectedExportRequestIds}
       />
 
       <ConfirmDeleteModal 
@@ -1992,6 +2979,7 @@ const GroupItem: React.FC<{
   group: ApiGroup;
   activeRequest: ApiRequest;
   setActiveRequest: (req: ApiRequest) => void;
+  openTab: (req: ApiRequest) => void;
   selectedGroupId: string;
   setSelectedGroupId: (id: string) => void;
   expandedGroups: Set<string>;
@@ -2011,7 +2999,7 @@ const GroupItem: React.FC<{
   setIsAddingGroup: (val: boolean) => void;
   loadingIds: Set<string>;
 }> = ({ 
-  group, activeRequest, setActiveRequest, selectedGroupId, setSelectedGroupId, 
+  group, activeRequest, setActiveRequest, openTab, selectedGroupId, setSelectedGroupId, 
   expandedGroups, toggleGroup, addGroup, addRequest, deleteGroup, duplicateRequest, 
   moveRequest, setGroups, groups, isAddingGroup, parentGroupId, newGroupName, 
   setNewGroupName, handleAddGroup, setIsAddingGroup, loadingIds
@@ -2111,7 +3099,7 @@ const GroupItem: React.FC<{
           )}
 
           {group.groups?.map(subGroup => (
-            <GroupItem key={subGroup.id} group={subGroup} activeRequest={activeRequest} setActiveRequest={setActiveRequest} selectedGroupId={selectedGroupId} setSelectedGroupId={setSelectedGroupId} expandedGroups={expandedGroups} toggleGroup={toggleGroup} addGroup={addGroup} addRequest={addRequest} deleteGroup={deleteGroup} duplicateRequest={duplicateRequest} moveRequest={moveRequest} setGroups={setGroups} groups={groups} isAddingGroup={isAddingGroup} parentGroupId={parentGroupId} newGroupName={newGroupName} setNewGroupName={setNewGroupName} handleAddGroup={handleAddGroup} setIsAddingGroup={setIsAddingGroup} loadingIds={loadingIds} />
+            <GroupItem key={subGroup.id} group={subGroup} activeRequest={activeRequest} setActiveRequest={setActiveRequest} openTab={openTab} selectedGroupId={selectedGroupId} setSelectedGroupId={setSelectedGroupId} expandedGroups={expandedGroups} toggleGroup={toggleGroup} addGroup={addGroup} addRequest={addRequest} deleteGroup={deleteGroup} duplicateRequest={duplicateRequest} moveRequest={moveRequest} setGroups={setGroups} groups={groups} isAddingGroup={isAddingGroup} parentGroupId={parentGroupId} newGroupName={newGroupName} setNewGroupName={setNewGroupName} handleAddGroup={handleAddGroup} setIsAddingGroup={setIsAddingGroup} loadingIds={loadingIds} />
           ))}
 
           {group.requests.map((req, index) => (
@@ -2136,7 +3124,7 @@ const GroupItem: React.FC<{
                 draggedRequestId = null;
               }}
               onClick={() => {
-                setActiveRequest(req);
+                openTab(req);
                 setSelectedGroupId(group.id);
               }}
               className={`relative cursor-pointer p-2 rounded text-xs flex justify-between items-center group/req transition-colors ${activeRequest.id === req.id ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-400'}`}
@@ -2192,6 +3180,189 @@ const GroupItem: React.FC<{
           )}
         </div>
       )}
+    </div>
+  );
+};
+
+const ExportModal: React.FC<{
+  isOpen: boolean;
+  onClose: () => void;
+  serviceCode: string;
+  setServiceCode: (val: string) => void;
+  onExport: () => void;
+  groups: ApiGroup[];
+  selectedRequestIds: Set<string>;
+  setSelectedRequestIds: React.Dispatch<React.SetStateAction<Set<string>>>;
+}> = ({ isOpen, onClose, serviceCode, setServiceCode, onExport, groups, selectedRequestIds, setSelectedRequestIds }) => {
+  if (!isOpen) return null;
+
+  const toggleRequest = (id: string) => {
+    setSelectedRequestIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleGroup = (group: ApiGroup) => {
+    const getAllRequestIds = (g: ApiGroup): string[] => {
+      let ids = g.requests.map(r => r.id);
+      if (g.groups) {
+        g.groups.forEach(sub => {
+          ids = [...ids, ...getAllRequestIds(sub)];
+        });
+      }
+      return ids;
+    };
+
+    const allIds = getAllRequestIds(group);
+    const allSelected = allIds.every(id => selectedRequestIds.has(id));
+
+    setSelectedRequestIds(prev => {
+      const next = new Set(prev);
+      if (allSelected) {
+        allIds.forEach(id => next.delete(id));
+      } else {
+        allIds.forEach(id => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const renderSelectionTree = (items: ApiGroup[], level = 0) => {
+    return items.map(group => {
+      const allIds = (function getAll(g: ApiGroup): string[] {
+        let ids = g.requests.map(r => r.id);
+        g.groups?.forEach(sub => ids = [...ids, ...getAll(sub)]);
+        return ids;
+      })(group);
+      
+      const selectedCount = allIds.filter(id => selectedRequestIds.has(id)).length;
+      const isAllSelected = selectedCount === allIds.length && allIds.length > 0;
+      const isIndeterminate = selectedCount > 0 && selectedCount < allIds.length;
+
+      return (
+        <div key={group.id} className="mb-1">
+          <div 
+            className="flex items-center gap-2 py-1 px-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded cursor-pointer group"
+            style={{ paddingLeft: `${level * 16 + 8}px` }}
+            onClick={() => toggleGroup(group)}
+          >
+            <input 
+              type="checkbox" 
+              checked={isAllSelected}
+              ref={el => { if (el) el.indeterminate = isIndeterminate; }}
+              onChange={() => {}} // Handled by onClick of parent
+              className="custom-checkbox w-3.5 h-3.5"
+            />
+            <Folder size={14} className="text-gray-400" />
+            <span className="text-xs font-medium truncate flex-1">{group.name}</span>
+            <span className="text-[10px] text-gray-400">({selectedCount}/{allIds.length})</span>
+          </div>
+          {group.groups && renderSelectionTree(group.groups, level + 1)}
+          {group.requests.map(req => (
+            <div 
+              key={req.id}
+              className="flex items-center gap-2 py-1 px-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded cursor-pointer"
+              style={{ paddingLeft: `${(level + 1) * 16 + 8}px` }}
+              onClick={() => toggleRequest(req.id)}
+            >
+              <input 
+                type="checkbox" 
+                checked={selectedRequestIds.has(req.id)}
+                onChange={() => {}}
+                className="custom-checkbox w-3.5 h-3.5"
+              />
+              <span className={`text-[9px] font-bold w-8 ${
+                req.method === 'GET' ? 'text-green-600' : 
+                req.method === 'POST' ? 'text-yellow-600' : 
+                req.method === 'PUT' ? 'text-blue-600' : 'text-gray-500'
+              }`}>{req.method}</span>
+              <span className="text-xs truncate flex-1">{req.name}</span>
+            </div>
+          ))}
+        </div>
+      );
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4">
+      <div className="bg-white dark:bg-gray-900 w-full max-w-md rounded-lg shadow-xl flex flex-col max-h-[90vh]">
+        <div className="p-6 border-b border-gray-100 dark:border-gray-800">
+          <h2 className="text-lg font-bold mb-4 flex items-center gap-2">
+            <Upload size={20} className="text-blue-500" />
+            Export to custom IDL
+          </h2>
+          <div className="space-y-4">
+            <div>
+              <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase mb-2 block">ServiceCode</label>
+              <input 
+                autoFocus
+                type="text"
+                value={serviceCode}
+                onChange={(e) => setServiceCode(e.target.value)}
+                placeholder="e.g. las_ai_dev"
+                className="w-full bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-3 py-2 outline-none focus:border-blue-500 text-sm"
+              />
+            </div>
+          </div>
+        </div>
+        
+        <div className="flex-1 overflow-y-auto p-4 bg-gray-50/50 dark:bg-gray-950/50">
+          <div className="flex justify-between items-center mb-2 px-2">
+            <label className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase">Select APIs to Export</label>
+            <div className="flex gap-2">
+              <button 
+                onClick={() => {
+                  const allIds: string[] = [];
+                  const collect = (gs: ApiGroup[]) => gs.forEach(g => {
+                    g.requests.forEach(r => allIds.push(r.id));
+                    if (g.groups) collect(g.groups);
+                  });
+                  collect(groups);
+                  setSelectedRequestIds(new Set(allIds));
+                }}
+                className="text-[10px] text-blue-500 hover:underline"
+              >
+                Select All
+              </button>
+              <button 
+                onClick={() => setSelectedRequestIds(new Set())}
+                className="text-[10px] text-gray-500 hover:underline"
+              >
+                Deselect All
+              </button>
+            </div>
+          </div>
+          <div className="border border-gray-200 dark:border-gray-700 rounded bg-white dark:bg-gray-900 p-2 min-h-[200px]">
+            {renderSelectionTree(groups)}
+          </div>
+        </div>
+
+        <div className="p-6 border-t border-gray-100 dark:border-gray-800 flex flex-col gap-3">
+          <div className="flex justify-between items-center">
+            <span className="text-xs text-gray-500">{selectedRequestIds.size} API(s) selected</span>
+            <div className="flex gap-3">
+              <button 
+                onClick={onClose}
+                className="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded"
+              >
+                Cancel
+              </button>
+              <button 
+                onClick={onExport}
+                disabled={selectedRequestIds.size === 0}
+                className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Export JSON
+              </button>
+            </div>
+          </div>
+          <p className="text-[10px] text-gray-400 italic">Your ServiceCode will be remembered for future exports.</p>
+        </div>
+      </div>
     </div>
   );
 };
