@@ -42,6 +42,19 @@ interface Environment {
   variables: EnvVariable[];
 }
 
+const STANDARD_HEADERS = [
+  'Accept', 'Accept-Charset', 'Accept-Encoding', 'Accept-Language', 'Accept-Ranges', 'Age', 'Allow', 'Authorization',
+  'Cache-Control', 'Connection', 'Content-Encoding', 'Content-Language', 'Content-Length', 'Content-Location', 'Content-MD5',
+  'Content-Range', 'Content-Type', 'Cookie', 'Date', 'ETag', 'Expect', 'Expires', 'From', 'Host', 'If-Match',
+  'If-Modified-Since', 'If-None-Match', 'If-Range', 'If-Unmodified-Since', 'Last-Modified', 'Location', 'Max-Forwards',
+  'Pragma', 'Proxy-Authenticate', 'Proxy-Authorization', 'Range', 'Referer', 'Retry-After', 'Server', 'TE', 'Trailer',
+  'Transfer-Encoding', 'Upgrade', 'User-Agent', 'Vary', 'Via', 'Warning', 'WWW-Authenticate', 'X-Request-ID',
+  'X-Forwarded-For', 'X-Forwarded-Proto', 'X-Forwarded-Host'
+];
+
+// Global fallback for drag and drop since dataTransfer can be flaky in some webview versions
+let draggedRequestId: string | null = null;
+
 const App: React.FC = () => {
   const [groups, setGroups] = useState<ApiGroup[]>(() => {
     const saved = localStorage.getItem('api-groups');
@@ -532,19 +545,30 @@ const App: React.FC = () => {
 
   const checkAutocomplete = (text: string, cursor: number, target: 'url' | 'body' | { type: 'header', index: number, field: 'key' | 'value' }) => {
     const before = text.substring(0, cursor);
-    const match = before.match(/\{\{([^{}]*)$/);
-    if (match) {
-      const activeEl = document.activeElement as HTMLTextAreaElement | HTMLInputElement;
-      const coords = activeEl ? getCaretCoordinates(activeEl, cursor) : { top: 0, left: 0 };
-      
+    const variableMatch = before.match(/\{\{([^{}]*)$/);
+    
+    const activeEl = document.activeElement as HTMLTextAreaElement | HTMLInputElement;
+    const coords = activeEl ? getCaretCoordinates(activeEl, cursor) : { top: 0, left: 0 };
+
+    if (variableMatch) {
       setAutocomplete(prev => ({
         ...prev,
         visible: true,
-        filter: match[1],
+        filter: variableMatch[1],
         target,
         index: 0,
         x: coords.left,
-        y: coords.top + 20 // Offset slightly below line
+        y: coords.top + 20
+      }));
+    } else if (typeof target === 'object' && target.type === 'header' && target.field === 'key' && text.length > 0) {
+      setAutocomplete(prev => ({
+        ...prev,
+        visible: true,
+        filter: text,
+        target,
+        index: 0,
+        x: coords.left,
+        y: coords.top + 20
       }));
     } else {
       setAutocomplete(prev => ({ ...prev, visible: false }));
@@ -553,45 +577,65 @@ const App: React.FC = () => {
 
   const getSuggestions = () => {
     const activeEnv = environments.find(e => e.id === activeEnvId);
-    if (!activeEnv) return [];
-    return activeEnv.variables
-      .filter(v => v.key && v.key.toLowerCase().includes(autocomplete.filter.toLowerCase()))
-      .map(v => v.key);
+    const before = (document.activeElement as HTMLInputElement | HTMLTextAreaElement)?.value.substring(0, (document.activeElement as HTMLInputElement | HTMLTextAreaElement)?.selectionStart || 0) || '';
+    const isInsideVariable = /\{\{[^{}]*$/.test(before);
+
+    if (isInsideVariable) {
+      if (!activeEnv) return [];
+      return activeEnv.variables
+        .filter(v => v.key && v.key.toLowerCase().includes(autocomplete.filter.toLowerCase()))
+        .map(v => v.key);
+    } else if (typeof autocomplete.target === 'object' && autocomplete.target.type === 'header' && autocomplete.target.field === 'key') {
+      return STANDARD_HEADERS
+        .filter(h => h.toLowerCase().includes(autocomplete.filter.toLowerCase()))
+        .slice(0, 10);
+    }
+    
+    return [];
   };
 
   const applySuggestion = (suggestion: string) => {
     const target = autocomplete.target;
-    const insertText = suggestion + '}}';
-    
-    const updateText = (current: string, cursor: number) => {
-      const before = current.substring(0, cursor);
-      const after = current.substring(cursor);
-      const lastBraces = before.lastIndexOf('{{');
-      if (lastBraces === -1) return current;
-      return current.substring(0, lastBraces) + '{{' + insertText + after;
-    };
+    const before = (document.activeElement as HTMLInputElement | HTMLTextAreaElement)?.value.substring(0, (document.activeElement as HTMLInputElement | HTMLTextAreaElement)?.selectionStart || 0) || '';
+    const isInsideVariable = /\{\{[^{}]*$/.test(before);
 
-    if (target === 'url') {
-      const input = document.querySelector('input[placeholder="https://api.example.com/data"]') as HTMLInputElement;
-      const cursor = input?.selectionStart || 0;
-      setActiveRequest(prev => ({ ...prev, url: updateText(prev.url, cursor) }));
-      setTimeout(() => input?.focus(), 0);
-    } else if (target === 'body') {
-      const textarea = document.querySelector('textarea[spellcheck="false"]') as HTMLTextAreaElement;
-      const cursor = textarea?.selectionStart || 0;
-      setActiveRequest(prev => ({ ...prev, body: updateText(prev.body, cursor) }));
-      setTimeout(() => textarea?.focus(), 0);
-    } else if (typeof target === 'object' && target.type === 'header') {
-      const newHeaders = [...activeRequest.headers];
-      const h = newHeaders[target.index];
-      const field = target.field;
-      const text = h[field] || '';
-      const lastBraces = text.lastIndexOf('{{');
-      if (lastBraces !== -1) {
-        newHeaders[target.index] = { ...h, [field]: text.substring(0, lastBraces) + '{{' + insertText };
-        setActiveRequest(prev => ({ ...prev, headers: newHeaders }));
+    if (isInsideVariable) {
+      const insertText = suggestion + '}}';
+      const updateText = (current: string, cursor: number) => {
+        const b = current.substring(0, cursor);
+        const a = current.substring(cursor);
+        const lastBraces = b.lastIndexOf('{{');
+        if (lastBraces === -1) return current;
+        return current.substring(0, lastBraces) + '{{' + insertText + a;
+      };
+
+      if (target === 'url') {
+        const input = document.querySelector('input[placeholder="https://api.example.com/data"]') as HTMLInputElement;
+        const cursor = input?.selectionStart || 0;
+        setActiveRequest(prev => ({ ...prev, url: updateText(prev.url, cursor) }));
+        setTimeout(() => input?.focus(), 0);
+      } else if (target === 'body') {
+        const textarea = document.querySelector('textarea[spellcheck="false"]') as HTMLTextAreaElement;
+        const cursor = textarea?.selectionStart || 0;
+        setActiveRequest(prev => ({ ...prev, body: updateText(prev.body, cursor) }));
+        setTimeout(() => textarea?.focus(), 0);
+      } else if (typeof target === 'object' && target.type === 'header') {
+        const newHeaders = [...activeRequest.headers];
+        const h = newHeaders[target.index];
+        const field = target.field;
+        const text = h[field] || '';
+        const lastBraces = text.lastIndexOf('{{');
+        if (lastBraces !== -1) {
+          newHeaders[target.index] = { ...h, [field]: text.substring(0, lastBraces) + '{{' + insertText };
+          setActiveRequest(prev => ({ ...prev, headers: newHeaders }));
+        }
       }
+    } else if (typeof target === 'object' && target.type === 'header' && target.field === 'key') {
+      const newHeaders = [...activeRequest.headers];
+      newHeaders[target.index] = { ...newHeaders[target.index], key: suggestion };
+      setActiveRequest(prev => ({ ...prev, headers: newHeaders }));
     }
+    
     setAutocomplete(prev => ({ ...prev, visible: false }));
   };
 
@@ -625,42 +669,58 @@ const App: React.FC = () => {
     setSelectedGroupId(groupId);
   };
 
-  const moveRequest = (requestId: string, targetGroupId: string) => {
+  const moveRequest = (requestId: string, targetGroupId: string, targetIndex?: number) => {
+    console.log(`[moveRequest] Moving ${requestId} to group ${targetGroupId} at index ${targetIndex}`);
     let movedRequest: ApiRequest | null = null;
+    let originalGroupId: string | null = null;
+    let originalIndex: number | null = null;
 
-    // First, find and remove the request from its current location
-    const removeFromOldGroup = (items: ApiGroup[]): ApiGroup[] => {
+    // 1. Find and remove the request from its current location
+    const findAndRemove = (items: ApiGroup[]): ApiGroup[] => {
       return items.map(group => {
-        const found = group.requests.find(r => r.id === requestId);
-        if (found) {
-          movedRequest = found;
-          return { ...group, requests: group.requests.filter(r => r.id !== requestId) };
+        const idx = group.requests.findIndex(r => r.id === requestId);
+        if (idx !== -1) {
+          movedRequest = { ...group.requests[idx] };
+          originalGroupId = group.id;
+          originalIndex = idx;
+          const updatedRequests = group.requests.filter(r => r.id !== requestId);
+          return { ...group, requests: updatedRequests };
         }
         if (group.groups) {
-          return { ...group, groups: removeFromOldGroup(group.groups) };
+          return { ...group, groups: findAndRemove(group.groups) };
         }
         return group;
       });
     };
 
-    const groupsWithoutRequest = removeFromOldGroup(groups);
-
+    const nextGroups = findAndRemove(groups);
     if (!movedRequest) return;
 
-    // Then, add it to the target group
-    const addToNewGroup = (items: ApiGroup[]): ApiGroup[] => {
+    // 2. Adjust targetIndex if moving within the same group
+    let finalTargetIndex = targetIndex;
+    if (originalGroupId === targetGroupId && originalIndex !== null && finalTargetIndex !== undefined) {
+      if (originalIndex < finalTargetIndex) {
+        finalTargetIndex--;
+      }
+    }
+
+    // 3. Insert into the target group
+    const insertIntoTarget = (items: ApiGroup[]): ApiGroup[] => {
       return items.map(group => {
         if (group.id === targetGroupId) {
-          return { ...group, requests: [...group.requests, movedRequest!] };
+          const newRequests = [...group.requests];
+          const idx = finalTargetIndex === undefined ? newRequests.length : Math.max(0, Math.min(finalTargetIndex, newRequests.length));
+          newRequests.splice(idx, 0, movedRequest!);
+          return { ...group, requests: newRequests };
         }
         if (group.groups) {
-          return { ...group, groups: addToNewGroup(group.groups) };
+          return { ...group, groups: insertIntoTarget(group.groups) };
         }
         return group;
       });
     };
 
-    setGroups(addToNewGroup(groupsWithoutRequest));
+    setGroups(insertIntoTarget(nextGroups));
     setSelectedGroupId(targetGroupId);
   };
 
@@ -978,9 +1038,9 @@ const App: React.FC = () => {
   return (
     <div className={`flex h-screen ${theme === 'dark' ? 'dark' : ''} bg-white dark:bg-gray-900 text-gray-900 dark:text-white font-sans overflow-hidden`}>
       {/* Sidebar */}
-      <div className="w-64 border-r border-gray-200 dark:border-gray-700 p-4 flex flex-col shrink-0">
-        <div className="flex items-center justify-between mb-6">
-          <h1 className="text-xl font-bold flex items-center gap-2">
+      <div className="w-64 border-r border-gray-200 dark:border-gray-700 p-4 pt-12 flex flex-col shrink-0">
+        <div className="flex items-center justify-between mb-6 select-none" data-tauri-drag-region>
+          <h1 className="text-xl font-bold flex items-center gap-2 pointer-events-none">
             <Send size={20} className="text-blue-500" />
             LocalPost
           </h1>
@@ -1145,7 +1205,7 @@ const App: React.FC = () => {
       {/* Main Content */}
       <div className="flex-1 flex flex-col overflow-hidden">
         {/* Request Header */}
-        <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex gap-2">
+        <div className="p-4 pt-12 border-b border-gray-200 dark:border-gray-700 flex gap-2 select-none" data-tauri-drag-region>
           <select 
             value={activeRequest.method}
             onChange={(e) => setActiveRequest({...activeRequest, method: e.target.value})}
@@ -1527,6 +1587,8 @@ const AutocompleteDropdown: React.FC<{
 }> = ({ suggestions, activeIndex, onSelect, x, y }) => {
   if (suggestions.length === 0) return null;
 
+  const isVariable = /\{\{[^{}]*$/.test((document.activeElement as HTMLInputElement | HTMLTextAreaElement)?.value.substring(0, (document.activeElement as HTMLInputElement | HTMLTextAreaElement)?.selectionStart || 0) || '');
+
   return (
     <div 
       className="fixed z-[100] bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded shadow-xl max-h-48 overflow-y-auto min-w-[150px]"
@@ -1541,7 +1603,7 @@ const AutocompleteDropdown: React.FC<{
           onClick={() => onSelect(s)}
           className={`px-3 py-1.5 text-sm cursor-pointer border-b border-gray-100 dark:border-gray-700 last:border-0 flex items-center gap-2 ${i === activeIndex ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-700'}`}
         >
-          <span className="text-xs text-blue-500 font-bold">V</span>
+          <span className="text-xs text-blue-500 font-bold">{isVariable ? 'V' : 'H'}</span>
           <span className="truncate">{s}</span>
         </div>
       ))}
@@ -1845,7 +1907,7 @@ const GroupItem: React.FC<{
   addRequest: (groupId: string) => void;
   deleteGroup: (id: string) => void;
   duplicateRequest: (groupId: string, req: ApiRequest) => void;
-  moveRequest: (requestId: string, targetGroupId: string) => void;
+  moveRequest: (requestId: string, targetGroupId: string, targetIndex?: number) => void;
   setGroups: React.Dispatch<React.SetStateAction<ApiGroup[]>>;
   groups: ApiGroup[];
   isAddingGroup: boolean;
@@ -1862,26 +1924,67 @@ const GroupItem: React.FC<{
   setNewGroupName, handleAddGroup, setIsAddingGroup, loadingIds
 }) => {
   const isExpanded = expandedGroups.has(group.id);
-  const [isDragOver, setIsDragOver] = useState(false);
+  const [isDragOverGroup, setIsDragOverGroup] = useState(false);
+  const [dragOverReqId, setDragOverReqId] = useState<string | null>(null);
+  const [dragOverPos, setDragOverReqPos] = useState<'before' | 'after' | null>(null);
+
+  const handleDragOverReq = (e: React.DragEvent, reqId: string, _index: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const relativeY = e.clientY - rect.top;
+    const isTopHalf = relativeY < rect.height / 2;
+
+    setDragOverReqId(reqId);
+    setDragOverReqPos(isTopHalf ? 'before' : 'after');
+    setIsDragOverGroup(false);
+  };
+
+  const handleDropReq = (e: React.DragEvent, targetIndex: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    
+    const requestId = e.dataTransfer.getData('text/plain') || draggedRequestId;
+    const finalIndex = dragOverPos === 'after' ? targetIndex + 1 : targetIndex;
+    
+    console.log(`[Drop] Request ${requestId} to group ${group.id} at index ${finalIndex}`);
+    
+    setDragOverReqId(null);
+    setDragOverReqPos(null);
+    draggedRequestId = null;
+    
+    if (requestId) {
+      moveRequest(requestId, group.id, finalIndex);
+    }
+  };
 
   return (
     <div 
       className="mb-1"
       onDragOver={(e) => {
         e.preventDefault();
-        setIsDragOver(true);
+        e.stopPropagation();
+        if ((e.target as HTMLElement).closest('.group-folder-header')) {
+          setIsDragOverGroup(true);
+          setDragOverReqId(null);
+        }
       }}
-      onDragLeave={() => setIsDragOver(false)}
+      onDragLeave={() => setIsDragOverGroup(false)}
       onDrop={(e) => {
         e.preventDefault();
-        setIsDragOver(false);
-        const requestId = e.dataTransfer.getData('requestId');
+        e.stopPropagation();
+        setIsDragOverGroup(false);
+        const requestId = e.dataTransfer.getData('text/plain') || draggedRequestId;
+        console.log(`[Drop Group] Dropped ${requestId} onto group ${group.id}`);
+        draggedRequestId = null;
         if (requestId) {
           moveRequest(requestId, group.id);
         }
       }}
     >
-      <div className={`flex items-center justify-between p-2 rounded cursor-pointer group/item ${selectedGroupId === group.id ? 'bg-blue-50/50 dark:bg-blue-900/20' : 'hover:bg-gray-100 dark:hover:bg-gray-800'} ${isDragOver ? 'border-2 border-dashed border-blue-500 bg-blue-50/30' : ''}`}>
+      <div className={`flex items-center justify-between p-2 rounded cursor-pointer group/item group-folder-header ${selectedGroupId === group.id ? 'bg-blue-50/50 dark:bg-blue-900/20' : 'hover:bg-gray-100 dark:hover:bg-gray-800'} ${isDragOverGroup ? 'ring-2 ring-blue-500 ring-inset bg-blue-50/30' : ''}`}>
         <div className="flex items-center gap-1 flex-1 truncate" onClick={() => { toggleGroup(group.id); setSelectedGroupId(group.id); }}>
           <span className="text-gray-400">
             {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -1892,26 +1995,14 @@ const GroupItem: React.FC<{
           </span>
         </div>
         <div className="flex gap-1 opacity-0 group-hover/item:opacity-100 transition-opacity">
-          <button 
-            onClick={(e) => { e.stopPropagation(); addRequest(group.id); }} 
-            className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-green-500"
-            title="Add Request"
-          >
+          <button onClick={(e) => { e.stopPropagation(); addRequest(group.id); }} className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-green-500" title="Add Request">
             <Plus size={12} />
           </button>
-          <button 
-            onClick={(e) => { e.stopPropagation(); addGroup(group.id); }} 
-            className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-blue-500"
-            title="Add Sub-group"
-          >
+          <button onClick={(e) => { e.stopPropagation(); addGroup(group.id); }} className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-blue-500" title="Add Sub-group">
             <FolderPlus size={12} />
           </button>
           {group.id !== 'default' && (
-            <button 
-              onClick={(e) => { e.stopPropagation(); deleteGroup(group.id); }} 
-              className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-red-500"
-              title="Delete Group"
-            >
+            <button onClick={(e) => { e.stopPropagation(); deleteGroup(group.id); }} className="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded text-gray-400 hover:text-red-500" title="Delete Group">
               <Trash2 size={12} />
             </button>
           )}
@@ -1922,62 +2013,50 @@ const GroupItem: React.FC<{
         <div className="ml-4 border-l border-gray-100 dark:border-gray-800 pl-2 mt-1 space-y-1">
           {isAddingGroup && parentGroupId === group.id && (
             <div className="p-2 bg-gray-50 dark:bg-gray-800 rounded border border-blue-500">
-              <input
-                autoFocus
-                placeholder="Sub-group Name"
-                value={newGroupName}
-                onChange={(e) => setNewGroupName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleAddGroup();
-                  if (e.key === 'Escape') setIsAddingGroup(false);
-                }}
-                className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none"
-              />
+              <input autoFocus placeholder="Sub-group Name" value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleAddGroup(); if (e.key === 'Escape') setIsAddingGroup(false); }} className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs outline-none" />
             </div>
           )}
 
           {group.groups?.map(subGroup => (
-            <GroupItem 
-              key={subGroup.id}
-              group={subGroup}
-              activeRequest={activeRequest}
-              setActiveRequest={setActiveRequest}
-              selectedGroupId={selectedGroupId}
-              setSelectedGroupId={setSelectedGroupId}
-              expandedGroups={expandedGroups}
-              toggleGroup={toggleGroup}
-              addGroup={addGroup}
-              addRequest={addRequest}
-              deleteGroup={deleteGroup}
-              duplicateRequest={duplicateRequest}
-              moveRequest={moveRequest}
-              setGroups={setGroups}
-              groups={groups}
-              isAddingGroup={isAddingGroup}
-              parentGroupId={parentGroupId}
-              newGroupName={newGroupName}
-              setNewGroupName={setNewGroupName}
-              handleAddGroup={handleAddGroup}
-              setIsAddingGroup={setIsAddingGroup}
-              loadingIds={loadingIds}
-            />
+            <GroupItem key={subGroup.id} group={subGroup} activeRequest={activeRequest} setActiveRequest={setActiveRequest} selectedGroupId={selectedGroupId} setSelectedGroupId={setSelectedGroupId} expandedGroups={expandedGroups} toggleGroup={toggleGroup} addGroup={addGroup} addRequest={addRequest} deleteGroup={deleteGroup} duplicateRequest={duplicateRequest} moveRequest={moveRequest} setGroups={setGroups} groups={groups} isAddingGroup={isAddingGroup} parentGroupId={parentGroupId} newGroupName={newGroupName} setNewGroupName={setNewGroupName} handleAddGroup={handleAddGroup} setIsAddingGroup={setIsAddingGroup} loadingIds={loadingIds} />
           ))}
 
-          {group.requests.map(req => (
+          {group.requests.map((req, index) => (
             <div 
               key={req.id}
               draggable={true}
               onDragStart={(e) => {
-                e.dataTransfer.setData('requestId', req.id);
+                e.dataTransfer.setData('text/plain', req.id);
                 e.dataTransfer.effectAllowed = 'move';
+                draggedRequestId = req.id;
+                console.log(`[DragStart] Started dragging ${req.id}`);
+              }}
+              onDragOver={(e) => handleDragOverReq(e, req.id, index)}
+              onDragLeave={() => {
+                setDragOverReqId(null);
+                setDragOverReqPos(null);
+              }}
+              onDrop={(e) => handleDropReq(e, index)}
+              onDragEnd={() => {
+                setDragOverReqId(null);
+                setDragOverReqPos(null);
+                draggedRequestId = null;
               }}
               onClick={() => {
                 setActiveRequest(req);
                 setSelectedGroupId(group.id);
               }}
-              className={`cursor-pointer p-2 rounded text-xs flex justify-between items-center group/req ${activeRequest.id === req.id ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-400'}`}
+              className={`relative cursor-pointer p-2 rounded text-xs flex justify-between items-center group/req transition-colors ${activeRequest.id === req.id ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-400'}`}
             >
-              <span className="truncate mr-2 flex items-center">
+              {/* Drop Indicators */}
+              {dragOverReqId === req.id && dragOverPos === 'before' && (
+                <div className="absolute top-0 left-0 right-0 h-0.5 bg-blue-500 z-10" />
+              )}
+              {dragOverReqId === req.id && dragOverPos === 'after' && (
+                <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-blue-500 z-10" />
+              )}
+
+              <span className="truncate mr-2 flex items-center pointer-events-none">
                 {loadingIds.has(req.id) ? (
                   <span className="animate-spin mr-2 text-blue-400">
                     <Settings size={10} />
@@ -1995,22 +2074,15 @@ const GroupItem: React.FC<{
                 <span className="truncate">{req.name}</span>
               </span>
               <div className="flex gap-1 opacity-0 group-hover/req:opacity-100 transition-opacity">
-                <button onClick={(e) => {
-                  e.stopPropagation();
-                  duplicateRequest(group.id, req);
-                }} className={`${activeRequest.id === req.id ? 'text-blue-200 hover:text-white' : 'text-gray-400 hover:text-blue-500'}`}>
+                <button onClick={(e) => { e.stopPropagation(); duplicateRequest(group.id, req); }} className={`${activeRequest.id === req.id ? 'text-blue-200 hover:text-white' : 'text-gray-400 hover:text-blue-500'}`}>
                   <Copy size={10} />
                 </button>
                 <button onClick={(e) => {
                   e.stopPropagation();
                   const updateRecursively = (items: ApiGroup[]): ApiGroup[] => {
                     return items.map(g => {
-                      if (g.id === group.id) {
-                        return { ...g, requests: g.requests.filter(r => r.id !== req.id) };
-                      }
-                      if (g.groups) {
-                        return { ...g, groups: updateRecursively(g.groups) };
-                      }
+                      if (g.id === group.id) return { ...g, requests: g.requests.filter(r => r.id !== req.id) };
+                      if (g.groups) return { ...g, groups: updateRecursively(g.groups) };
                       return g;
                     });
                   };
