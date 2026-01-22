@@ -1801,10 +1801,10 @@ const App: React.FC = () => {
           style={{ marginRight: '-0.5px' }}
         />
         <div className="flex items-center justify-between mb-6 select-none" data-tauri-drag-region>
-          <h1 className="text-xl font-bold flex items-center gap-2 pointer-events-none">
-            <Send size={20} className="text-blue-500" />
-            LocalPost
-          </h1>
+          <div className="flex items-center gap-2 pointer-events-none">
+            <img src="/logo.png" className="w-8 h-8 rounded-lg shadow-sm" alt="Logo" />
+            <h1 className="text-xl font-bold">LocalPost</h1>
+          </div>
           <div className="flex gap-1">
             <input 
               type="file" 
@@ -1841,31 +1841,6 @@ const App: React.FC = () => {
         </div>
         
         <div className="flex-1 overflow-y-auto">
-          {/* Environments Selector */}
-          <div className="mb-6 p-2 bg-gray-50 dark:bg-gray-800 rounded border border-gray-200 dark:border-gray-700">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-bold text-gray-500 uppercase flex items-center gap-1">
-                <Globe size={12} /> Environment
-              </span>
-              <button 
-                onClick={() => setIsEnvModalOpen(true)}
-                className="text-gray-400 hover:text-blue-500"
-                title="Manage Environments"
-              >
-                <Settings size={14} />
-              </button>
-            </div>
-            <select 
-              value={activeEnvId}
-              onChange={(e) => setActiveEnvId(e.target.value)}
-              className="w-full bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-sm outline-none focus:border-blue-500"
-            >
-              {environments.map(env => (
-                <option key={env.id} value={env.id}>{env.name}</option>
-              ))}
-            </select>
-          </div>
-
           {isAddingGroup && !parentGroupId && (
             <div className="mb-4 p-2 bg-gray-50 dark:bg-gray-800 rounded border border-blue-500">
               <input
@@ -2032,58 +2007,83 @@ const App: React.FC = () => {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col overflow-hidden">
-        {/* Tabs Bar */}
-        <div className="flex items-center bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 overflow-x-auto no-scrollbar pt-10" data-tauri-drag-region>
-          {tabs.map((tab) => (
-            <div 
-              key={tab.id}
-              onClick={() => {
-                setActiveTabId(tab.id);
-                setActiveRequest(tab);
-                const gid = findGroupIdByRequestId(tab.id, groups);
-                if (gid) setSelectedGroupId(gid);
-              }}
-              className={`flex items-center gap-2 px-4 py-2 border-r border-gray-200 dark:border-gray-700 cursor-pointer min-w-[120px] max-w-[200px] group transition-colors ${activeTabId === tab.id ? 'bg-white dark:bg-gray-800' : 'hover:bg-gray-100 dark:hover:bg-gray-800/50'}`}
-            >
-              <span className={`text-[9px] font-bold shrink-0 ${
-                tab.method === 'GET' ? 'text-green-600' : 
-                tab.method === 'POST' ? 'text-yellow-600' : 
-                tab.method === 'PUT' ? 'text-blue-600' : 
-                tab.method === 'DELETE' ? 'text-red-600' : 'text-gray-500'
-              }`}>{tab.method}</span>
-              <span className={`text-xs truncate flex-1 ${activeTabId === tab.id ? 'font-medium' : 'text-gray-500'}`}>{tab.name}</span>
-              <div className="flex gap-0.5 group-hover:opacity-100 opacity-0 transition-opacity">
-                <button 
-                  onClick={(e) => duplicateTab(tab, e)}
-                  className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400"
-                  title="Duplicate Tab"
-                >
-                  <Copy size={12} />
-                </button>
-                <button 
-                  onClick={(e) => closeTab(tab.id, e)}
-                  className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400"
-                  title="Close Tab"
-                >
-                  <X size={12} />
-                </button>
+        {/* Tabs Bar & Env Selector */}
+        <div className="flex items-center justify-between bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 pt-10 px-2" data-tauri-drag-region>
+          <div className="flex-1 flex overflow-x-auto no-scrollbar">
+            {tabs.map((tab) => (
+              <div 
+                key={tab.id}
+                onClick={() => {
+                  setActiveTabId(tab.id);
+                  setActiveRequest(tab);
+                  const gid = findGroupIdByRequestId(tab.id, groups);
+                  if (gid) setSelectedGroupId(gid);
+                }}
+                className={`flex items-center gap-2 px-4 py-2 border-r border-gray-200 dark:border-gray-700 cursor-pointer min-w-[120px] max-w-[200px] group transition-colors ${activeTabId === tab.id ? 'bg-white dark:bg-gray-800' : 'hover:bg-gray-100 dark:hover:bg-gray-800/50'}`}
+              >
+                <span className={`text-[9px] font-bold shrink-0 ${
+                  tab.method === 'GET' ? 'text-green-600' : 
+                  tab.method === 'POST' ? 'text-yellow-600' : 
+                  tab.method === 'PUT' ? 'text-blue-600' : 
+                  tab.method === 'DELETE' ? 'text-red-600' : 'text-gray-500'
+                }`}>{tab.method}</span>
+                <span className={`text-xs truncate flex-1 ${activeTabId === tab.id ? 'font-medium' : 'text-gray-500'}`}>{tab.name}</span>
+                <div className="flex gap-0.5 group-hover:opacity-100 opacity-0 transition-opacity">
+                  <button 
+                    onClick={(e) => duplicateTab(tab, e)}
+                    className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400"
+                    title="Duplicate Tab"
+                  >
+                    <Copy size={12} />
+                  </button>
+                  <button 
+                    onClick={(e) => closeTab(tab.id, e)}
+                    className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400"
+                    title="Close Tab"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
               </div>
+            ))}
+            <button 
+              onClick={() => openTab({
+                id: Date.now().toString(),
+                name: 'New Request',
+                method: 'GET',
+                url: '',
+                headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+                body: '',
+              })}
+              className="p-3 text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-800/50 transition-colors"
+              title="New Tab"
+            >
+              <Plus size={16} />
+            </button>
+          </div>
+
+          {/* Environments Selector (Moved to Header) */}
+          <div className="flex items-center gap-2 pl-4 border-l border-gray-200 dark:border-gray-700 py-1 mb-1">
+            <div className="flex items-center gap-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 shadow-sm">
+              <Globe size={12} className="text-gray-400" />
+              <select 
+                value={activeEnvId}
+                onChange={(e) => setActiveEnvId(e.target.value)}
+                className="bg-transparent text-xs outline-none min-w-[100px] max-w-[150px] cursor-pointer"
+              >
+                {environments.map(env => (
+                  <option key={env.id} value={env.id}>{env.name}</option>
+                ))}
+              </select>
+              <button 
+                onClick={() => setIsEnvModalOpen(true)}
+                className="text-gray-400 hover:text-blue-500 ml-1"
+                title="Manage Environments"
+              >
+                <Settings size={14} />
+              </button>
             </div>
-          ))}
-          <button 
-            onClick={() => openTab({
-              id: Date.now().toString(),
-              name: 'New Request',
-              method: 'GET',
-              url: '',
-              headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
-              body: '',
-            })}
-            className="p-3 text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-800/50 transition-colors"
-            title="New Tab"
-          >
-            <Plus size={16} />
-          </button>
+          </div>
         </div>
 
         {/* Request Header */}
