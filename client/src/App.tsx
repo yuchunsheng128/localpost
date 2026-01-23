@@ -1205,7 +1205,7 @@ const App: React.FC = () => {
         
         <div className="flex items-center justify-between px-4 mb-4 select-none">
           <div className="flex items-center gap-2">
-            <div className="w-6 h-6 bg-postman-orange rounded flex items-center justify-center text-white font-black text-xs">LP</div>
+            <img src="/logo.png" alt="Logo" className="w-6 h-6 rounded object-contain" />
             <span className="text-xs font-bold uppercase tracking-tight opacity-70">Collections</span>
           </div>
           <div className="flex gap-1">
